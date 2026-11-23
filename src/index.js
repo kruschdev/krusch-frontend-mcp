@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { existsSync, realpathSync } from "fs";
 import { resolve as resolvePath } from "path";
 import { fileURLToPath } from "url";
@@ -69,7 +70,7 @@ async function loadMcpToolkit() {
 
 const { createMcpServer, defineMcpTool } = await loadMcpToolkit();
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.1.2";
 
 export const FRONTEND_TOOL_CAPABILITIES = {
     analyzeLayoutStructure,

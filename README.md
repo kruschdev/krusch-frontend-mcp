@@ -4,7 +4,7 @@
 
 # krusch-frontend-mcp
 
-> Give your AI agent a design eye — MCP tools for color theory, layout analysis, canonical component templates, and design system enforcement.
+> Give your AI agent a design eye: MCP tools for color theory, layout analysis, canonical component templates, and design system enforcement.
 
 [![Node.js 22+](https://img.shields.io/badge/Node.js-22+-green.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -12,25 +12,26 @@
 [![Storage: sqlite-vec + FTS5](https://img.shields.io/badge/Storage-sqlite--vec%20%2B%20FTS5%20Hybrid-lightgrey.svg)](#architecture)
 [![Tests: 48 Passed](https://img.shields.io/badge/tests-48%20passed-brightgreen.svg)](#development)
 [![M8ven Score](https://m8ven.ai/badge/mcp/kruschdev/krusch-frontend-mcp)](https://m8ven.ai/mcp/kruschdev/krusch-frontend-mcp?s=readme)
+[![AddonAudit](https://addonaudit.com/badges/dev-krusch-krusch-frontend-mcp.svg)](https://addonaudit.com/addon/dev-krusch-krusch-frontend-mcp/)
 
 AI-powered styling assistant [MCP server](https://modelcontextprotocol.io/) that provides deterministic design utilities, canonical HTML/SVG/Vercel layout primitives, and Hybrid RAG-backed design rule retrieval for autonomous frontend development.
 
 ## Features
 
-- **12 MCP tools** — deterministic CSS/color algorithms, canonical component & Vercel templates, provenance graph traversal, and LLM-assisted generation
-- **48 curated design rules** — WCAG accessibility, Refactoring UI heuristics, Vercel Next.js App Router / Edge streaming patterns, typography, and spacing
-- **Canonical template substrate (16 templates)** — bit-for-bit HTML/SVG brand primitives (`article-shell`, `site-header`, `footer-deadbolt`, `deadbolt-svg`, `cyber-grid`, `nav-back`) and `@krusch/toolkit` + Vercel Lego bricks (`lego-vercel-nextjs-shell`, `lego-vercel-edge-sse`, `lego-vercel-json`, etc.) preventing ad-hoc layout drift
-- **Figma token ingestion** — parse design system JSON directly into CSS custom properties or the RAG store
-- **Hybrid `sqlite-vec` + SQLite `FTS5` (`BM25`) RRF** — combines `1024d` cosine similarity with lexical `BM25` search via Reciprocal Rank Fusion, with automatic zero-network `FTS5` fallback when offline
-- **Fleet-aware Ollama routing** — optional multi-node load balancing for embeddings
+- **12 MCP tools**: deterministic CSS/color algorithms, canonical component & Vercel templates, provenance graph traversal, and LLM-assisted generation
+- **48 curated design rules**: WCAG accessibility, Refactoring UI heuristics, Vercel Next.js App Router / Edge streaming patterns, typography, and spacing
+- **Canonical template substrate (16 templates)**: bit-for-bit HTML/SVG brand primitives (`article-shell`, `site-header`, `footer-deadbolt`, `deadbolt-svg`, `cyber-grid`, `nav-back`) and `@krusch/toolkit` + Vercel Lego bricks (`lego-vercel-nextjs-shell`, `lego-vercel-edge-sse`, `lego-vercel-json`, etc.) preventing ad-hoc layout drift
+- **Figma token ingestion**: parse design system JSON directly into CSS custom properties or the RAG store
+- **Hybrid `sqlite-vec` + SQLite `FTS5` (`BM25`) RRF**: combines `1024d` cosine similarity with lexical `BM25` search via Reciprocal Rank Fusion, with automatic zero-network `FTS5` fallback when offline
+- **Fleet-aware Ollama routing**: optional multi-node load balancing for embeddings
 
 ## Requirements
 
 - **Node.js 22+**
 - **[Ollama](https://ollama.ai/)** running locally (or on a remote host; optional for deterministic tools and offline `FTS5` rule retrieval)
 - Recommended Ollama models:
-  - `snowflake-arctic-embed2` — `8,192`-ctx `1024`-dim embedder for design rules and tokens (or configurable `EMBED_MODEL`)
-  - `qwen2.5-coder:7b` — for layout analysis and component style generation (or configurable `LLM_MODEL`)
+  - `snowflake-arctic-embed2`: `8,192`-ctx `1024`-dim embedder for design rules and tokens (or configurable `EMBED_MODEL`)
+  - `qwen2.5-coder:7b`: for layout analysis and component style generation (or configurable `LLM_MODEL`)
 
 ```bash
 ollama pull snowflake-arctic-embed2
@@ -63,7 +64,7 @@ On first run, seed the database with 48 curated design rules:
 npm run seed
 ```
 
-This is idempotent — running it again safely replaces existing rules.
+This is idempotent, running it again safely replaces existing rules.
 
 ## Configuration
 
@@ -134,9 +135,9 @@ Add to your MCP client configuration:
 
 The `query_design_rules` and `generate_component_styles` tools support an optional `paradigm` filter:
 
-- **`universal`** (35 rules) — WCAG accessibility, spacing scales, typography, color systems, layout patterns, animation timing
-- **`refactoring-ui`** (7 rules) — Heuristics from Refactoring UI: hierarchy through weight, de-emphasized borders, visual alignment
-- **`vercel`** (6 rules) — Vercel Next.js App Router SSR hydration safety (`useMounted`), unbuffered Edge SSE streaming (`force-dynamic`, `no-transform`), Web-Standards Edge runtime purity, zero-CLS font/SVG sizing, and `vercel.json` security headers
+- **`universal`** (35 rules): WCAG accessibility, spacing scales, typography, color systems, layout patterns, animation timing
+- **`refactoring-ui`** (7 rules): Heuristics from Refactoring UI: hierarchy through weight, de-emphasized borders, visual alignment
+- **`vercel`** (6 rules): Vercel Next.js App Router SSR hydration safety (`useMounted`), unbuffered Edge SSE streaming (`force-dynamic`, `no-transform`), Web-Standards Edge runtime purity, zero-CLS font/SVG sizing, and `vercel.json` security headers
 
 ## Development
 
@@ -163,7 +164,7 @@ krusch-frontend-mcp/
 │   │   ├── db.js           # Standalone better-sqlite3 wrapper
 │   │   └── llm.js          # Minimal Ollama chat client
 │   └── tools/
-│       ├── color.js        # HSL/Hex math — palette generation + WCAG contrast
+│       ├── color.js        # HSL/Hex math - palette generation + WCAG contrast
 │       ├── tailwind.js     # AST-based CSS → Tailwind class mapping
 │       ├── figma.js        # Figma JSON token ingestion + CSS variable generation
 │       ├── design-rules.js # RAG-powered design rule retrieval

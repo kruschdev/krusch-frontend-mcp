@@ -324,7 +324,7 @@ const tailwindMap = {
     'aspect-ratio: 16 / 9;': 'aspect-video',
 };
 
-import css from 'css';
+import postcss from 'postcss';
 
 /**
  * Expands CSS shorthand properties (margin, padding) into their directional components.
@@ -383,15 +383,20 @@ export function cssToTailwind(cssString) {
         ? cssString.slice(0, MAX_CSS_INPUT_CHARS)
         : cssString;
 
-    let ast;
+    const declarations = [];
     try {
-        ast = css.parse(`* { ${boundedCss} }`);
+        const root = postcss.parse(`* { ${boundedCss} }`);
+        root.walkDecls((decl) => {
+            declarations.push({
+                type: 'declaration',
+                property: decl.prop,
+                value: decl.value
+            });
+        });
     } catch {
         // If it fails to parse, fallback to empty array
         return { tailwind_classes: '', unmapped_css: [boundedCss] };
     }
-
-    const declarations = ast.stylesheet.rules[0]?.declarations || [];
 
     const classes = [];
     const unmapped = [];
