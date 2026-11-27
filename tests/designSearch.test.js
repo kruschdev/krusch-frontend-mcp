@@ -63,7 +63,9 @@ test('httpPost injects JSON Content-Type header and wraps network errors in Http
     }
 });
 
-import { escapeFts5Query, fuseRrfResults } from '../src/rag-engine.js';
+import { escapeFts5Query, fuseRrfResults, searchRagFts } from '../src/rag-engine.js';
+import { getDb as getRawDb, resetDbForTest } from '../src/lib/db.js';
+import { config } from '../src/config.js';
 import { buildDeterministicComponentCss } from '../src/tools/component-styles.js';
 import { buildDeterministicLayoutAnalysis } from '../src/tools/layout.js';
 
@@ -96,4 +98,28 @@ test('buildDeterministicComponentCss and buildDeterministicLayoutAnalysis produc
 
     const flexLayout = buildDeterministicLayoutAnalysis('<nav class="navbar"></nav>');
     assert.ok(flexLayout.includes('display: flex;'));
+});
+
+test('searchRagFts logs FTS5 query errors to stderr instead of silently swallowing them', async () => {
+    const prevMemPath = config.memoryDbPath;
+    config.memoryDbPath = ':memory:';
+    resetDbForTest();
+    const origError = console.error;
+    const logged = [];
+    console.error = (...args) => logged.push(args.join(' '));
+    try {
+        // Warm isolated :memory: schema, then drop FTS table to trigger fallback catch
+        await searchRagFts('warmup', 1);
+        getRawDb().exec('DROP TABLE frontend_rag_fts');
+        const res = await searchRagFts('button contrast', 3);
+        assert.deepEqual(res, []);
+        assert.ok(
+            logged.some((msg) => msg.includes('[rag-engine] FTS5 search fallback error:')),
+            `Expected stderr error log, got: ${JSON.stringify(logged)}`
+        );
+    } finally {
+        console.error = origError;
+        config.memoryDbPath = prevMemPath;
+        resetDbForTest();
+    }
 });

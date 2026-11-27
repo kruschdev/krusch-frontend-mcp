@@ -312,7 +312,8 @@ export async function searchRagFts(queryText, limit = 5, paradigm = null) {
                 confidence: parseFloat(normalizedScore.toFixed(2)),
             };
         });
-    } catch {
+    } catch (e) {
+        console.error('[rag-engine] FTS5 search fallback error:', e?.message || e);
         return [];
     }
 }
