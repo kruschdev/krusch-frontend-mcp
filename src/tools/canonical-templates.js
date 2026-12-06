@@ -146,7 +146,7 @@ export const CANONICAL_TEMPLATES = {
       </a>
     </div>
     <p>Engineering sovereign, deterministic AI infrastructure &amp; open-source agent tooling.</p>
-    <p>Follow along on <a href="https://github.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">GitHub (@kruschdev)</a>, <a href="https://www.linkedin.com/in/kevin-saylor-ruschman-1080493a3/" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">LinkedIn</a> &amp; <a href="https://x.com/Kev96790724" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">X (@Kev96790724)</a>.</p>
+    <p>Follow along on <a href="https://github.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">GitHub (@kruschdev)</a>, <a href="https://www.linkedin.com/in/kevin-saylor-ruschman-1080493a3/" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">LinkedIn</a> &amp; <a href="https://x.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">X (@kruschdev)</a>.</p>
     <p class="copyright">&copy; 2026 krusch.dev · Kevin Ruschman. All rights reserved.</p>
   </footer>
 </body>
@@ -181,7 +181,7 @@ export const CANONICAL_TEMPLATES = {
     </a>
   </div>
   <p>Engineering sovereign, deterministic AI infrastructure &amp; open-source agent tooling.</p>
-  <p>Follow along on <a href="https://github.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">GitHub (@kruschdev)</a>, <a href="https://www.linkedin.com/in/kevin-saylor-ruschman-1080493a3/" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">LinkedIn</a> &amp; <a href="https://x.com/Kev96790724" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">X (@Kev96790724)</a>.</p>
+  <p>Follow along on <a href="https://github.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">GitHub (@kruschdev)</a>, <a href="https://www.linkedin.com/in/kevin-saylor-ruschman-1080493a3/" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">LinkedIn</a> &amp; <a href="https://x.com/kruschdev" target="_blank" rel="noopener" style="color: var(--accent-cyan); text-decoration: none;">X (@kruschdev)</a>.</p>
   <p class="copyright">&copy; 2026 krusch.dev · Kevin Ruschman. All rights reserved.</p>
 </footer>`
   },
