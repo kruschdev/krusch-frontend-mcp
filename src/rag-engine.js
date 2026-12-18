@@ -219,45 +219,48 @@ export async function getDb(options = {}) {
 export async function addRagItem(type, content, metadata, embeddingVector = null, parentId = null, actionTrace = null) {
     await getDb();
     
-    let versionId = 1;
-    if (parentId) {
-        const parent = query('SELECT version_id, status FROM frontend_rag WHERE id = ?', [parentId])[0];
-        if (!parent) throw new Error(`Parent ID ${parentId} not found`);
-        if (parent.status !== 'active') throw new Error(`Parent ID ${parentId} is no longer active`);
-        versionId = parent.version_id + 1;
-        run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [parentId]);
-        run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [parentId]);
-    }
-
     const safeMeta = metadata && typeof metadata === 'object' ? metadata : {};
-
-    // Insert into base table
-    const { lastInsertRowid } = run(
-        `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-        [type, content, JSON.stringify(safeMeta), parentId, versionId, actionTrace ? JSON.stringify(actionTrace) : null]
-    );
-
-    // Index in FTS5 for zero-network BM25 & Hybrid RRF
-    run(
-        `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-        [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
-    );
-    
     const hasNonZeroVector =
         Array.isArray(embeddingVector) &&
         embeddingVector.length === config.embedding.dimension &&
         embeddingVector.some((v) => v !== 0);
 
-    if (hasNonZeroVector) {
-        // Insert into vector table using Float32Array buffer for sqlite-vec
-        const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
-        run(
-            `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
-            [BigInt(lastInsertRowid), buf]
+    const writeTx = getRawDb().transaction(() => {
+        let versionId = 1;
+        if (parentId) {
+            const parent = query('SELECT version_id, status FROM frontend_rag WHERE id = ?', [parentId])[0];
+            if (!parent) throw new Error(`Parent ID ${parentId} not found`);
+            if (parent.status !== 'active') throw new Error(`Parent ID ${parentId} is no longer active`);
+            versionId = parent.version_id + 1;
+            run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [parentId]);
+            run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [parentId]);
+        }
+
+        // Insert into base table
+        const { lastInsertRowid } = run(
+            `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+            [type, content, JSON.stringify(safeMeta), parentId, versionId, actionTrace ? JSON.stringify(actionTrace) : null]
         );
-    }
-    
-    return lastInsertRowid;
+
+        // Index in FTS5 for zero-network BM25 & Hybrid RRF
+        run(
+            `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
+            [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
+        );
+
+        if (hasNonZeroVector) {
+            // Insert into vector table using Float32Array buffer for sqlite-vec
+            const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
+            run(
+                `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
+                [BigInt(lastInsertRowid), buf]
+            );
+        }
+
+        return lastInsertRowid;
+    });
+
+    return writeTx();
 }
 
 /**
