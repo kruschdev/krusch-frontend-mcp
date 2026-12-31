@@ -1,3 +1,4 @@
+import postcss from 'postcss';
 import { upsertRagItem } from '../rag-engine.js';
 import { getEmbedding, isZeroVector } from './embed.js';
 
@@ -5,12 +6,121 @@ export const _deps = { upsertRagItem, getEmbedding, isZeroVector };
 
 const MAX_DEPTH = 64;
 const MAX_TOKENS = 10_000;
-const LEGACY_TOKEN_META_KEYS = new Set(['value', 'type', 'description', 'extensions']);
-const ALIAS_TOKEN_RE = /\{([A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*)\}/g;
-const WHOLE_ALIAS_RE = /^\{([A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*)\}$/;
+const LEGACY_TOKEN_META_KEYS = new Set([
+    'value',
+    'type',
+    'description',
+    'extensions',
+    'attributes',
+    'deprecated',
+]);
+const ALIAS_TOKEN_RE = /\{([^{}\r\n;\0]+)\}/g;
+const WHOLE_ALIAS_RE = /^\{([^{}\r\n;\0]+)\}$/;
+
+const COLOR_FN_SPACES = new Set([
+    'srgb',
+    'srgb-linear',
+    'display-p3',
+    'a98-rgb',
+    'prophoto-rgb',
+    'rec2020',
+    'xyz-d50',
+    'xyz-d65',
+]);
+const DIRECT_COLOR_SPACES = new Set(['lab', 'lch', 'oklab', 'oklch', 'hsl', 'hwb']);
 
 function isPlainObject(v) {
     return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isDimensionObject(v) {
+    return (
+        isPlainObject(v) &&
+        Object.hasOwn(v, 'value') &&
+        typeof v.unit === 'string' &&
+        (typeof v.value === 'number' || typeof v.value === 'string') &&
+        Object.keys(v).length === 2
+    );
+}
+
+function isStructuredColorObject(v) {
+    return isPlainObject(v) && typeof v.colorSpace === 'string' && Array.isArray(v.components);
+}
+
+function assertMaxValueDepth(val, baseDepth = 0, maxDepth = MAX_DEPTH) {
+    if (baseDepth > maxDepth) {
+        throw new Error(`Maximum token nesting depth (${maxDepth}) exceeded`);
+    }
+    if (val === null || typeof val !== 'object') {
+        return;
+    }
+    const stack = [{ node: val, depth: baseDepth + 1 }];
+    while (stack.length > 0) {
+        const { node, depth } = stack.pop();
+        if (depth > maxDepth) {
+            throw new Error(`Maximum token nesting depth (${maxDepth}) exceeded`);
+        }
+        if (Array.isArray(node)) {
+            for (let i = node.length - 1; i >= 0; i--) {
+                const item = node[i];
+                if (item !== null && typeof item === 'object') {
+                    stack.push({ node: item, depth: depth + 1 });
+                }
+            }
+        } else if (isPlainObject(node)) {
+            const values = Object.values(node);
+            for (let i = values.length - 1; i >= 0; i--) {
+                const v = values[i];
+                if (v !== null && typeof v === 'object') {
+                    stack.push({ node: v, depth: depth + 1 });
+                }
+            }
+        }
+    }
+}
+
+function canonicalizeValue(root, maxDepth = MAX_DEPTH) {
+    if (root === null || typeof root !== 'object') {
+        return root;
+    }
+    const rootClone = Array.isArray(root) ? new Array(root.length) : {};
+    const stack = [{ src: root, dst: rootClone, depth: 1 }];
+    while (stack.length > 0) {
+        const { src, dst, depth } = stack.pop();
+        if (depth > maxDepth) {
+            throw new Error(`Maximum token nesting depth (${maxDepth}) exceeded`);
+        }
+        if (Array.isArray(src)) {
+            for (let i = src.length - 1; i >= 0; i--) {
+                const item = src[i];
+                if (item !== null && typeof item === 'object') {
+                    const child = Array.isArray(item) ? new Array(item.length) : {};
+                    dst[i] = child;
+                    stack.push({ src: item, dst: child, depth: depth + 1 });
+                } else {
+                    dst[i] = item;
+                }
+            }
+        } else {
+            const sortedKeys = Object.keys(src).sort();
+            for (const key of sortedKeys) {
+                const val = src[key];
+                if (val === undefined) continue;
+                if (val !== null && typeof val === 'object') {
+                    const child = Array.isArray(val) ? new Array(val.length) : {};
+                    dst[key] = child;
+                    stack.push({ src: val, dst: child, depth: depth + 1 });
+                } else {
+                    dst[key] = val;
+                }
+            }
+        }
+    }
+    return rootClone;
+}
+
+function canonicalJsonStringify(val, maxDepth = MAX_DEPTH) {
+    return JSON.stringify(canonicalizeValue(val, maxDepth));
 }
 
 function parseTokensRoot(tokensJsonStr) {
@@ -20,7 +130,10 @@ function parseTokensRoot(tokensJsonStr) {
     let tokens;
     try {
         tokens = JSON.parse(tokensJsonStr);
-    } catch {
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw new Error(`Maximum token nesting depth (${MAX_DEPTH}) exceeded`);
+        }
         throw new Error('Invalid JSON tokens');
     }
     if (!isPlainObject(tokens)) {
@@ -53,35 +166,86 @@ function isDtcgLeaf(node) {
     return isPlainObject(node) && Object.hasOwn(node, '$value') && node.$value !== undefined;
 }
 
-function isLegacyLeaf(node) {
+function looksLikeLegacyLeafShape(obj) {
+    if (!isPlainObject(obj) || !Object.hasOwn(obj, 'value') || obj.value === undefined) {
+        return false;
+    }
+    if (isDimensionObject(obj) || isStructuredColorObject(obj)) {
+        return false;
+    }
+    for (const key of Object.keys(obj)) {
+        if (key === '$root') return false;
+        if (!LEGACY_TOKEN_META_KEYS.has(key) && !key.startsWith('$')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function hasNestedTokenDescendant(rootVal, maxSteps) {
+    if (!isPlainObject(rootVal)) return false;
+    const stack = [{ node: rootVal, steps: 0 }];
+    while (stack.length > 0) {
+        const { node, steps } = stack.pop();
+        if (isDimensionObject(node) || isStructuredColorObject(node)) {
+            continue;
+        }
+        if (isDtcgLeaf(node) || looksLikeLegacyLeafShape(node)) {
+            return true;
+        }
+        if (steps >= maxSteps) {
+            continue;
+        }
+        for (const [k, v] of Object.entries(node)) {
+            if (k.startsWith('$') && k !== '$root') continue;
+            if (isPlainObject(v)) {
+                stack.push({ node: v, steps: steps + 1 });
+            }
+        }
+    }
+    return false;
+}
+
+function isLegacyLeaf(node, currentDepth = 0) {
     if (!isPlainObject(node) || !Object.hasOwn(node, 'value') || node.value === undefined) {
         return false;
     }
 
     const keys = Object.keys(node);
     for (const key of keys) {
+        if (key === '$root') {
+            return false;
+        }
         if (!LEGACY_TOKEN_META_KEYS.has(key) && !key.startsWith('$')) {
             return false;
         }
     }
 
-    if (isPlainObject(node.value)) {
-        if (Object.hasOwn(node.value, '$value') || Object.hasOwn(node.value, 'value')) {
-            return false;
-        }
-        for (const subVal of Object.values(node.value)) {
-            if (isPlainObject(subVal) && (Object.hasOwn(subVal, '$value') || Object.hasOwn(subVal, 'value'))) {
+    const remainingDepth = Math.max(0, MAX_DEPTH - currentDepth);
+
+    for (const key of keys) {
+        if (
+            key !== 'value' &&
+            key !== 'extensions' &&
+            key !== 'attributes' &&
+            !key.startsWith('$') &&
+            isPlainObject(node[key])
+        ) {
+            if (hasNestedTokenDescendant(node[key], remainingDepth)) {
                 return false;
             }
         }
     }
 
-    for (const key of keys) {
-        if (key !== 'value' && key !== 'extensions' && !key.startsWith('$') && isPlainObject(node[key])) {
-            if (Object.hasOwn(node[key], '$value') || Object.hasOwn(node[key], 'value')) {
-                return false;
-            }
-        }
+    if (!isPlainObject(node.value)) {
+        return true;
+    }
+    if (isDimensionObject(node.value) || isStructuredColorObject(node.value)) {
+        return true;
+    }
+
+    if (hasNestedTokenDescendant(node.value, remainingDepth)) {
+        return false;
     }
 
     return true;
@@ -90,13 +254,13 @@ function isLegacyLeaf(node) {
 /**
  * Iteratively flatten Figma/DTCG token trees with depth, token-count, and collision checks.
  * @param {Record<string, any>} rootObj
- * @returns {Array<{ name: string, rawPath: string, normalizedPath: string, segments: string[], normalizedSegments: string[], value: any, type: string }>}
+ * @returns {Array<{ name: string, rawPath: string, normalizedPath: string, extraRawPaths: string[], extraNormPaths: string[], segments: string[], normalizedSegments: string[], value: any, type: string, depth: number }>}
  */
 function flattenTokensIterative(rootObj) {
     const flatTokens = [];
     const seenVarNames = new Map();
 
-    // Stack frame: { node, rawSegments, normalizedSegments, inheritedType, depth }
+    // Stack frame: { node, rawSegments, normalizedSegments, extraRawPaths, extraNormPaths, inheritedType, depth, isRootToken }
     const stack = [];
     const rootType = typeof rootObj.$type === 'string' ? rootObj.$type : null;
     const rootEntries = Object.entries(rootObj);
@@ -109,14 +273,26 @@ function flattenTokensIterative(rootObj) {
             node: val,
             rawSegments: [key],
             normalizedSegments: [normalizeCssSegment(key)],
+            extraRawPaths: [],
+            extraNormPaths: [],
             inheritedType: rootType,
             depth: 1,
+            isRootToken: false,
         });
     }
 
     while (stack.length > 0) {
         const frame = stack.pop();
-        const { node, rawSegments, normalizedSegments, inheritedType, depth } = frame;
+        const {
+            node,
+            rawSegments,
+            normalizedSegments,
+            extraRawPaths,
+            extraNormPaths,
+            inheritedType,
+            depth,
+            isRootToken,
+        } = frame;
 
         if (depth > MAX_DEPTH) {
             throw new Error(`Token nesting depth exceeds maximum of ${MAX_DEPTH} at '${rawSegments.join('.')}'`);
@@ -127,13 +303,15 @@ function flattenTokensIterative(rootObj) {
         }
 
         const dtcgLeaf = isDtcgLeaf(node);
-        const legacyLeaf = !dtcgLeaf && isLegacyLeaf(node);
+        const legacyLeaf = !dtcgLeaf && isLegacyLeaf(node, depth);
 
         if (dtcgLeaf || legacyLeaf) {
             if (flatTokens.length >= MAX_TOKENS) {
                 throw new Error(`Token count exceeds maximum of ${MAX_TOKENS}`);
             }
             const tokenValue = dtcgLeaf ? node.$value : node.value;
+            assertMaxValueDepth(tokenValue, depth, MAX_DEPTH);
+
             const rawType = dtcgLeaf
                 ? (typeof node.$type === 'string' ? node.$type : inheritedType)
                 : (typeof node.type === 'string' ? node.type : (typeof node.$type === 'string' ? node.$type : inheritedType));
@@ -152,11 +330,18 @@ function flattenTokensIterative(rootObj) {
                 name: varName,
                 rawPath,
                 normalizedPath: normalizedSegments.join('.'),
+                extraRawPaths,
+                extraNormPaths,
                 segments: rawSegments,
                 normalizedSegments,
                 value: tokenValue,
                 type: tokenType,
+                depth,
             });
+            continue;
+        }
+
+        if (isRootToken) {
             continue;
         }
 
@@ -164,6 +349,21 @@ function flattenTokensIterative(rootObj) {
         const entries = Object.entries(node);
         for (let i = entries.length - 1; i >= 0; i--) {
             const [childKey, childVal] = entries[i];
+            if (childKey === '$root') {
+                if (!isPlainObject(childVal)) continue;
+                stack.push({
+                    key: '$root',
+                    node: childVal,
+                    rawSegments,
+                    normalizedSegments,
+                    extraRawPaths: [[...rawSegments, '$root'].join('.')],
+                    extraNormPaths: [[...normalizedSegments, '$root'].join('.')],
+                    inheritedType: nextType,
+                    depth,
+                    isRootToken: true,
+                });
+                continue;
+            }
             if (childKey.startsWith('$')) continue;
             if (!isPlainObject(childVal)) continue;
 
@@ -179,8 +379,11 @@ function flattenTokensIterative(rootObj) {
                 node: childVal,
                 rawSegments: [...rawSegments, childKey],
                 normalizedSegments: [...normalizedSegments, normalizeCssSegment(childKey)],
+                extraRawPaths: [],
+                extraNormPaths: [],
                 inheritedType: nextType,
                 depth: nextDepth,
+                isRootToken: false,
             });
         }
     }
@@ -198,31 +401,95 @@ function serializeCssString(raw) {
     return `"${escaped}"`;
 }
 
-function hasUnbalancedQuotes(val) {
+function hasUnsafeCssSyntax(val) {
     let quote = null;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+
     for (let i = 0; i < val.length; i++) {
         const ch = val[i];
         if (ch === '\\') {
+            if (i + 1 >= val.length) {
+                return true;
+            }
             i++;
             continue;
         }
         if (quote) {
             if (ch === quote) quote = null;
-        } else if (ch === '"' || ch === "'") {
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
             quote = ch;
+        } else if (ch === '(') {
+            parenDepth++;
+        } else if (ch === ')') {
+            if (parenDepth === 0) return true;
+            parenDepth--;
+        } else if (ch === '[') {
+            bracketDepth++;
+        } else if (ch === ']') {
+            if (bracketDepth === 0) return true;
+            bracketDepth--;
         }
     }
-    return quote !== null;
+
+    return quote !== null || parenDepth !== 0 || bracketDepth !== 0;
 }
 
 function assertSafeCssValue(val, varName) {
-    if (/[;{}\r\n\0]/.test(val) || val.includes('/*') || val.includes('*/') || hasUnbalancedQuotes(val)) {
+    if (/[;{}\r\n\0]/.test(val) || val.includes('/*') || val.includes('*/') || hasUnsafeCssSyntax(val)) {
         throw new Error(`Unsafe CSS value for token '--${varName}': disallowed rule-breakout or control characters`);
     }
 }
 
+function serializeStructuredColor(obj) {
+    if (!isStructuredColorObject(obj)) {
+        throw new Error('Invalid structured color token: expected colorSpace and components');
+    }
+    const rawSpace = obj.colorSpace.trim().toLowerCase();
+    const space = rawSpace === 'xyz' ? 'xyz-d65' : rawSpace;
+
+    if (!COLOR_FN_SPACES.has(space) && !DIRECT_COLOR_SPACES.has(space)) {
+        throw new Error(`Unsupported structured color space: '${obj.colorSpace}'`);
+    }
+    if (obj.components.length !== 3) {
+        throw new Error(`Invalid structured color components for '${space}': expected 3 channels`);
+    }
+
+    const formattedComponents = obj.components.map((comp) => {
+        if (comp === 'none') return 'none';
+        if (typeof comp === 'number' && Number.isFinite(comp)) return String(comp);
+        throw new Error(`Invalid structured color component value: ${String(comp)}`);
+    });
+
+    let alphaSuffix = '';
+    if (obj.alpha !== undefined && obj.alpha !== null && obj.alpha !== 1) {
+        if (obj.alpha === 'none') {
+            alphaSuffix = ' / none';
+        } else if (typeof obj.alpha === 'number' && Number.isFinite(obj.alpha)) {
+            alphaSuffix = ` / ${obj.alpha}`;
+        } else {
+            throw new Error(`Invalid structured color alpha value: ${String(obj.alpha)}`);
+        }
+    }
+
+    const channels = formattedComponents.join(' ');
+    if (COLOR_FN_SPACES.has(space)) {
+        return `color(${space} ${channels}${alphaSuffix})`;
+    }
+    return `${space}(${channels}${alphaSuffix})`;
+}
+
+function formatColorValue(color) {
+    if (isStructuredColorObject(color)) {
+        return serializeStructuredColor(color);
+    }
+    return String(color).trim();
+}
+
 function formatDimensionValue(val) {
-    if (isPlainObject(val) && val.value !== undefined && typeof val.unit === 'string') {
+    if (isDimensionObject(val)) {
         return `${val.value}${val.unit}`;
     }
     if (typeof val === 'number') {
@@ -231,20 +498,23 @@ function formatDimensionValue(val) {
     return String(val).trim();
 }
 
-function serializeSingleShadow(shadowObj) {
-    if (!isPlainObject(shadowObj)) {
-        throw new Error('Invalid boxShadow token entry: expected an object');
+function serializeSingleShadow(shadowEntry) {
+    if (typeof shadowEntry === 'string' && WHOLE_ALIAS_RE.test(shadowEntry.trim())) {
+        return shadowEntry.trim();
+    }
+    if (!isPlainObject(shadowEntry)) {
+        throw new Error('Invalid boxShadow token entry: expected an object or token alias');
     }
     const isInset =
-        shadowObj.inset === true ||
-        String(shadowObj.type || '').toLowerCase() === 'innershadow' ||
-        String(shadowObj.type || '').toLowerCase() === 'inset';
+        shadowEntry.inset === true ||
+        String(shadowEntry.type || '').toLowerCase() === 'innershadow' ||
+        String(shadowEntry.type || '').toLowerCase() === 'inset';
 
-    const x = shadowObj.offsetX ?? shadowObj.x ?? '0';
-    const y = shadowObj.offsetY ?? shadowObj.y ?? '0';
-    const blur = shadowObj.blur;
-    const spread = shadowObj.spread;
-    const color = shadowObj.color;
+    const x = shadowEntry.offsetX ?? shadowEntry.x ?? '0';
+    const y = shadowEntry.offsetY ?? shadowEntry.y ?? '0';
+    const blur = shadowEntry.blur;
+    const spread = shadowEntry.spread;
+    const color = shadowEntry.color;
 
     const parts = [];
     if (isInset) parts.push('inset');
@@ -261,8 +531,11 @@ function serializeSingleShadow(shadowObj) {
         parts.push(formatDimensionValue(spread));
     }
 
-    if (color !== undefined && color !== null && String(color).trim() !== '') {
-        parts.push(String(color).trim());
+    if (color !== undefined && color !== null) {
+        const formattedColor = formatColorValue(color);
+        if (formattedColor !== '') {
+            parts.push(formattedColor);
+        }
     }
     return parts.join(' ');
 }
@@ -278,13 +551,44 @@ function serializeBorder(borderObj) {
     if (borderObj.style !== undefined && borderObj.style !== null && String(borderObj.style).trim() !== '') {
         parts.push(String(borderObj.style).trim());
     }
-    if (borderObj.color !== undefined && borderObj.color !== null && String(borderObj.color).trim() !== '') {
-        parts.push(String(borderObj.color).trim());
+    if (borderObj.color !== undefined && borderObj.color !== null) {
+        const formattedColor = formatColorValue(borderObj.color);
+        if (formattedColor !== '') {
+            parts.push(formattedColor);
+        }
     }
     if (parts.length === 0) {
         throw new Error('Invalid border token value: missing width, style, and color');
     }
     return parts.join(' ');
+}
+
+function formatGradientPosition(pos) {
+    if (pos === undefined || pos === null) return '';
+    if (typeof pos === 'number' && Number.isFinite(pos)) {
+        const pct = pos >= 0 && pos <= 1 ? Number((pos * 100).toFixed(4)) : pos;
+        return `${pct}%`;
+    }
+    if (isDimensionObject(pos)) {
+        return `${pos.value}${pos.unit}`;
+    }
+    return String(pos).trim();
+}
+
+function serializeGradient(stops) {
+    return stops
+        .map((stop) => {
+            if (typeof stop === 'string') {
+                return stop.trim();
+            }
+            if (!isPlainObject(stop) || stop.color === undefined || stop.color === null) {
+                throw new Error('Invalid gradient stop entry: expected { color, position? }');
+            }
+            const colorStr = formatColorValue(stop.color);
+            const posStr = formatGradientPosition(stop.position);
+            return posStr ? `${colorStr} ${posStr}` : colorStr;
+        })
+        .join(', ');
 }
 
 function isShadowType(type) {
@@ -297,134 +601,220 @@ function isStringType(type) {
     return t === 'string' || t === 'content';
 }
 
-function expandTokenToCssEntries(token) {
+function hasObjectOrArrayItem(arr) {
+    return arr.some((item) => item !== null && typeof item === 'object');
+}
+
+function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
     const lowerType = String(token.type || '').toLowerCase();
     const val = token.value;
 
-    // Box shadow (object or array of objects)
+    const singleEntry = (rawValue, type = token.type) => ({
+        entries: [{
+            varName: token.name,
+            rawPath: token.rawPath,
+            normalizedPath: token.normalizedPath,
+            extraRawPaths: token.extraRawPaths || [],
+            extraNormPaths: token.extraNormPaths || [],
+            subRawSegments: [],
+            subNormSegments: [],
+            rawValue,
+            type,
+        }],
+        isCompositeExpanded: false,
+    });
+
+    // Structured DTCG color object
+    if (isStructuredColorObject(val)) {
+        return singleEntry(serializeStructuredColor(val), token.type === 'unknown' ? 'color' : token.type);
+    }
+
+    // Box shadow (object or array of objects/aliases)
     if (isShadowType(lowerType) && (isPlainObject(val) || Array.isArray(val))) {
         const rawCss = Array.isArray(val)
             ? val.map(serializeSingleShadow).join(', ')
             : serializeSingleShadow(val);
-        return [{
-            varName: token.name,
-            rawPath: token.rawPath,
-            normalizedPath: token.normalizedPath,
-            rawValue: rawCss,
-            type: token.type,
-        }];
+        return singleEntry(rawCss);
     }
 
     // Border composite
     if (lowerType === 'border' && isPlainObject(val)) {
-        return [{
-            varName: token.name,
-            rawPath: token.rawPath,
-            normalizedPath: token.normalizedPath,
-            rawValue: serializeBorder(val),
-            type: token.type,
-        }];
+        return singleEntry(serializeBorder(val));
     }
 
-    // W3C DTCG dimension object { value: number, unit: string }
-    if (lowerType === 'dimension' && isPlainObject(val) && val.value !== undefined && typeof val.unit === 'string') {
-        return [{
-            varName: token.name,
-            rawPath: token.rawPath,
-            normalizedPath: token.normalizedPath,
-            rawValue: `${val.value}${val.unit}`,
-            type: token.type,
-        }];
+    // Gradient stop array
+    if (lowerType === 'gradient' && Array.isArray(val)) {
+        return singleEntry(serializeGradient(val));
+    }
+
+    // W3C DTCG dimension object { value: number|string, unit: string }
+    if (isDimensionObject(val)) {
+        return singleEntry(`${val.value}${val.unit}`, token.type === 'unknown' ? 'dimension' : token.type);
     }
 
     // Cubic bezier array
     if (lowerType === 'cubicbezier' && Array.isArray(val) && val.length === 4) {
-        return [{
-            varName: token.name,
-            rawPath: token.rawPath,
-            normalizedPath: token.normalizedPath,
-            rawValue: `cubic-bezier(${val.join(', ')})`,
-            type: token.type,
-        }];
+        return singleEntry(`cubic-bezier(${val.join(', ')})`);
     }
 
-    // Typography or generic plain-object composite: iteratively expand sub-properties into kebab-case CSS variables
-    if (isPlainObject(val)) {
+    // Plain-object composite or array containing objects/nested arrays: iteratively expand sub-properties
+    if (isPlainObject(val) || (Array.isArray(val) && hasObjectOrArrayItem(val))) {
         const entries = [];
         const stack = [];
-        const subEntries = Object.entries(val);
-        for (let i = subEntries.length - 1; i >= 0; i--) {
-            const [subKey, subVal] = subEntries[i];
-            if (subKey.startsWith('$')) continue;
-            stack.push({
-                rawSegments: [...token.segments, subKey],
-                normalizedSegments: [...token.normalizedSegments, normalizeCssSegment(subKey)],
-                val: subVal,
-                depth: token.segments.length + 1,
-            });
+
+        if (Array.isArray(val)) {
+            for (let i = val.length - 1; i >= 0; i--) {
+                const idxSeg = String(i);
+                stack.push({
+                    subRawSegments: [idxSeg],
+                    subNormSegments: [idxSeg],
+                    val: val[i],
+                    depth: token.depth + 1,
+                });
+            }
+        } else {
+            const subEntries = Object.entries(val);
+            for (let i = subEntries.length - 1; i >= 0; i--) {
+                const [subKey, subVal] = subEntries[i];
+                if (subKey.startsWith('$')) continue;
+                stack.push({
+                    subRawSegments: [subKey],
+                    subNormSegments: [normalizeCssSegment(subKey)],
+                    val: subVal,
+                    depth: token.depth + 1,
+                });
+            }
         }
 
         while (stack.length > 0) {
             const item = stack.pop();
             if (item.depth > MAX_DEPTH) {
-                throw new Error(
-                    `Token nesting depth exceeds maximum of ${MAX_DEPTH} at '${item.rawSegments.join('.')}'`
-                );
+                throw new Error(`Maximum token nesting depth (${MAX_DEPTH}) exceeded`);
             }
+            if (entries.length >= remainingBudget) {
+                throw new Error(`Expanded CSS variable count exceeds maximum of ${MAX_TOKENS}`);
+            }
+
+            const rawSegments = [...token.segments, ...item.subRawSegments];
+            const normalizedSegments = [...token.normalizedSegments, ...item.subNormSegments];
+
+            if (isDimensionObject(item.val)) {
+                entries.push({
+                    varName: normalizedSegments.join('-'),
+                    rawPath: rawSegments.join('.'),
+                    normalizedPath: normalizedSegments.join('.'),
+                    extraRawPaths: [],
+                    extraNormPaths: [],
+                    subRawSegments: item.subRawSegments,
+                    subNormSegments: item.subNormSegments,
+                    rawValue: `${item.val.value}${item.val.unit}`,
+                    type: 'dimension',
+                });
+                continue;
+            }
+
+            if (isStructuredColorObject(item.val)) {
+                entries.push({
+                    varName: normalizedSegments.join('-'),
+                    rawPath: rawSegments.join('.'),
+                    normalizedPath: normalizedSegments.join('.'),
+                    extraRawPaths: [],
+                    extraNormPaths: [],
+                    subRawSegments: item.subRawSegments,
+                    subNormSegments: item.subNormSegments,
+                    rawValue: serializeStructuredColor(item.val),
+                    type: 'color',
+                });
+                continue;
+            }
+
             if (isPlainObject(item.val)) {
-                if (item.val.value !== undefined && typeof item.val.unit === 'string' && Object.keys(item.val).length === 2) {
-                    entries.push({
-                        varName: item.normalizedSegments.join('-'),
-                        rawPath: item.rawSegments.join('.'),
-                        normalizedPath: item.normalizedSegments.join('.'),
-                        rawValue: `${item.val.value}${item.val.unit}`,
-                        type: 'dimension',
-                    });
-                    continue;
-                }
                 const nested = Object.entries(item.val);
                 for (let i = nested.length - 1; i >= 0; i--) {
                     const [k, v] = nested[i];
                     if (k.startsWith('$')) continue;
                     stack.push({
-                        rawSegments: [...item.rawSegments, k],
-                        normalizedSegments: [...item.normalizedSegments, normalizeCssSegment(k)],
+                        subRawSegments: [...item.subRawSegments, k],
+                        subNormSegments: [...item.subNormSegments, normalizeCssSegment(k)],
                         val: v,
                         depth: item.depth + 1,
                     });
                 }
-            } else {
-                const rawStr = Array.isArray(item.val) ? item.val.map(String).join(', ') : String(item.val);
+                continue;
+            }
+
+            if (Array.isArray(item.val)) {
+                if (item.val.length === 0) continue;
+                if (hasObjectOrArrayItem(item.val)) {
+                    for (let i = item.val.length - 1; i >= 0; i--) {
+                        const idxSeg = String(i);
+                        stack.push({
+                            subRawSegments: [...item.subRawSegments, idxSeg],
+                            subNormSegments: [...item.subNormSegments, idxSeg],
+                            val: item.val[i],
+                            depth: item.depth + 1,
+                        });
+                    }
+                    continue;
+                }
                 entries.push({
-                    varName: item.normalizedSegments.join('-'),
-                    rawPath: item.rawSegments.join('.'),
-                    normalizedPath: item.normalizedSegments.join('.'),
-                    rawValue: rawStr,
+                    varName: normalizedSegments.join('-'),
+                    rawPath: rawSegments.join('.'),
+                    normalizedPath: normalizedSegments.join('.'),
+                    extraRawPaths: [],
+                    extraNormPaths: [],
+                    subRawSegments: item.subRawSegments,
+                    subNormSegments: item.subNormSegments,
+                    rawValue: item.val.map(String).join(', '),
                     type: 'unknown',
                 });
+                continue;
             }
+
+            entries.push({
+                varName: normalizedSegments.join('-'),
+                rawPath: rawSegments.join('.'),
+                normalizedPath: normalizedSegments.join('.'),
+                extraRawPaths: [],
+                extraNormPaths: [],
+                subRawSegments: item.subRawSegments,
+                subNormSegments: item.subNormSegments,
+                rawValue: String(item.val),
+                type: 'unknown',
+            });
         }
-        return entries;
+        return { entries, isCompositeExpanded: true };
     }
 
-    // Array of non-shadow primitives
+    // Array of primitives (e.g. fontFamily stack)
     if (Array.isArray(val)) {
-        return [{
-            varName: token.name,
-            rawPath: token.rawPath,
-            normalizedPath: token.normalizedPath,
-            rawValue: val.map((item) => (isPlainObject(item) ? serializeSingleShadow(item) : String(item))).join(', '),
-            type: token.type,
-        }];
+        return singleEntry(val.map(String).join(', '));
     }
 
-    return [{
-        varName: token.name,
-        rawPath: token.rawPath,
-        normalizedPath: token.normalizedPath,
-        rawValue: String(val),
-        type: token.type,
-    }];
+    return singleEntry(String(val));
+}
+
+function normalizeAliasPath(ref) {
+    return ref
+        .split('.')
+        .map((seg) => (seg === '$root' ? '$root' : normalizeCssSegment(seg)))
+        .join('.');
+}
+
+function lookupPathMap(ref, rawMap, normMap) {
+    if (rawMap.has(ref)) {
+        return rawMap.get(ref);
+    }
+    let normalizedRef;
+    try {
+        normalizedRef = normalizeAliasPath(ref);
+    } catch {
+        return undefined;
+    }
+    if (normMap.has(normalizedRef)) {
+        return normMap.get(normalizedRef);
+    }
+    return undefined;
 }
 
 function extractAliasRefs(rawValue, type) {
@@ -442,15 +832,9 @@ function extractAliasRefs(rawValue, type) {
 }
 
 function resolveAliasTarget(ref, rawPathToVar, normPathToVar) {
-    if (rawPathToVar.has(ref)) {
-        return rawPathToVar.get(ref);
-    }
-    const normalizedRef = ref
-        .split('.')
-        .map((seg) => normalizeCssSegment(seg))
-        .join('.');
-    if (normPathToVar.has(normalizedRef)) {
-        return normPathToVar.get(normalizedRef);
+    const resolved = lookupPathMap(ref, rawPathToVar, normPathToVar);
+    if (resolved !== undefined) {
+        return resolved;
     }
     throw new Error(`Unresolved token alias reference: '{${ref}}'`);
 }
@@ -508,14 +892,15 @@ export async function ingestFigmaTokens(tokensJsonStr) {
     let unchanged = 0;
 
     for (const token of flatTokens) {
-        const displayValue =
-            typeof token.value === 'object' && token.value !== null
-                ? JSON.stringify(token.value)
-                : String(token.value);
+        const isObjectVal = typeof token.value === 'object' && token.value !== null;
+        const canonicalValue = isObjectVal ? canonicalizeValue(token.value, MAX_DEPTH) : token.value;
+        const displayValue = isObjectVal
+            ? canonicalJsonStringify(canonicalValue, MAX_DEPTH)
+            : String(canonicalValue);
         const content = `Design Token: ${token.name}. Type: ${token.type}. Value: ${displayValue}`;
         const tokenMeta = {
             name: token.name,
-            value: token.value,
+            value: canonicalValue,
             type: token.type,
             path: token.rawPath,
         };
@@ -554,26 +939,111 @@ export function generateCssVariables(tokensJsonStr) {
     const tokens = parseTokensRoot(tokensJsonStr);
     const flatTokens = flattenTokensIterative(tokens);
 
+    // Index flat tokens for whole-composite alias resolution
+    const tokenByRawPath = new Map();
+    const tokenByNormPath = new Map();
+    for (const token of flatTokens) {
+        tokenByRawPath.set(token.rawPath, token);
+        tokenByNormPath.set(token.normalizedPath, token);
+        for (const p of token.extraRawPaths || []) {
+            tokenByRawPath.set(p, token);
+        }
+        for (const p of token.extraNormPaths || []) {
+            tokenByNormPath.set(p, token);
+        }
+    }
+
+    // Pre-expand non-whole-alias tokens so composite targets are known
+    const expandedByToken = new Map();
+    for (const token of flatTokens) {
+        const wholeMatch =
+            typeof token.value === 'string' ? WHOLE_ALIAS_RE.exec(token.value.trim()) : null;
+        if (!wholeMatch) {
+            expandedByToken.set(token, expandTokenToCssEntries(token, MAX_TOKENS));
+        }
+    }
+
+    // Resolve whole-token aliases to either composite forwarding entries or normal scalar entries
     const expandedEntries = [];
     const seenEmittedVars = new Map();
     const rawPathToVar = new Map();
     const normPathToVar = new Map();
 
+    const registerEntry = (entry) => {
+        if (expandedEntries.length >= MAX_TOKENS) {
+            throw new Error(`Expanded CSS variable count exceeds maximum of ${MAX_TOKENS}`);
+        }
+        if (seenEmittedVars.has(entry.varName)) {
+            throw new Error(
+                `Normalized CSS variable collision for '--${entry.varName}': '${seenEmittedVars.get(entry.varName)}' conflicts with '${entry.rawPath}'`
+            );
+        }
+        seenEmittedVars.set(entry.varName, entry.rawPath);
+        rawPathToVar.set(entry.rawPath, entry.varName);
+        normPathToVar.set(entry.normalizedPath, entry.varName);
+        for (const p of entry.extraRawPaths || []) {
+            rawPathToVar.set(p, entry.varName);
+        }
+        for (const p of entry.extraNormPaths || []) {
+            normPathToVar.set(p, entry.varName);
+        }
+        expandedEntries.push(entry);
+    };
+
     for (const token of flatTokens) {
-        const entries = expandTokenToCssEntries(token);
+        if (expandedByToken.has(token)) {
+            const { entries } = expandedByToken.get(token);
+            for (const entry of entries) {
+                registerEntry(entry);
+            }
+            continue;
+        }
+
+        // Token value is a whole-alias string `{ref}`: follow chain iteratively to detect cycles or composite targets
+        const initialRef = WHOLE_ALIAS_RE.exec(token.value.trim())[1];
+        const immediateTarget = lookupPathMap(initialRef, tokenByRawPath, tokenByNormPath);
+        let cursor = immediateTarget;
+        const visited = new Set([token.name]);
+
+        while (cursor && !expandedByToken.has(cursor)) {
+            if (visited.has(cursor.name)) {
+                throw new Error(`Circular token alias reference detected involving '--${cursor.name}'`);
+            }
+            visited.add(cursor.name);
+            const nextMatch =
+                typeof cursor.value === 'string' ? WHOLE_ALIAS_RE.exec(cursor.value.trim()) : null;
+            if (!nextMatch) break;
+            cursor = lookupPathMap(nextMatch[1], tokenByRawPath, tokenByNormPath);
+        }
+
+        if (cursor && visited.has(cursor.name)) {
+            throw new Error(`Circular token alias reference detected involving '--${cursor.name}'`);
+        }
+
+        const resolvedExpansion = cursor ? expandedByToken.get(cursor) : null;
+        if (resolvedExpansion && resolvedExpansion.isCompositeExpanded && immediateTarget) {
+            for (const subEntry of resolvedExpansion.entries) {
+                const rawSegments = [...token.segments, ...subEntry.subRawSegments];
+                const normalizedSegments = [...token.normalizedSegments, ...subEntry.subNormSegments];
+                const targetSubPath = [...immediateTarget.segments, ...subEntry.subRawSegments].join('.');
+                registerEntry({
+                    varName: normalizedSegments.join('-'),
+                    rawPath: rawSegments.join('.'),
+                    normalizedPath: normalizedSegments.join('.'),
+                    extraRawPaths: [],
+                    extraNormPaths: [],
+                    subRawSegments: subEntry.subRawSegments,
+                    subNormSegments: subEntry.subNormSegments,
+                    rawValue: `{${targetSubPath}}`,
+                    type: subEntry.type,
+                });
+            }
+            continue;
+        }
+
+        const { entries } = expandTokenToCssEntries(token, MAX_TOKENS - expandedEntries.length);
         for (const entry of entries) {
-            if (expandedEntries.length >= MAX_TOKENS) {
-                throw new Error(`Expanded CSS variable count exceeds maximum of ${MAX_TOKENS}`);
-            }
-            if (seenEmittedVars.has(entry.varName)) {
-                throw new Error(
-                    `Normalized CSS variable collision for '--${entry.varName}': '${seenEmittedVars.get(entry.varName)}' conflicts with '${entry.rawPath}'`
-                );
-            }
-            seenEmittedVars.set(entry.varName, entry.rawPath);
-            rawPathToVar.set(entry.rawPath, entry.varName);
-            normPathToVar.set(entry.normalizedPath, entry.varName);
-            expandedEntries.push(entry);
+            registerEntry(entry);
         }
     }
 
@@ -600,5 +1070,25 @@ export function generateCssVariables(tokensJsonStr) {
         cssVars.push(`  --${entry.varName}: ${finalValue};`);
     }
 
-    return `:root {\n${cssVars.join('\n')}\n}`;
+    const cssOutput = `:root {\n${cssVars.join('\n')}\n}`;
+
+    let parsed;
+    try {
+        parsed = postcss.parse(cssOutput);
+    } catch (err) {
+        throw new Error(`Generated CSS failed PostCSS validation: ${err?.message || String(err)}`);
+    }
+    const nonCommentNodes = parsed.nodes.filter((n) => n.type !== 'comment');
+    const rules = nonCommentNodes.filter((n) => n.type === 'rule');
+    if (nonCommentNodes.length !== 1 || rules.length !== 1 || rules[0].selector !== ':root') {
+        throw new Error('Generated CSS failed PostCSS validation: expected exactly one :root rule');
+    }
+    const declCount = (rules[0].nodes || []).filter((n) => n.type === 'decl').length;
+    if (declCount !== cssVars.length) {
+        throw new Error(
+            `Generated CSS failed PostCSS validation: expected ${cssVars.length} declarations, got ${declCount}`
+        );
+    }
+
+    return cssOutput;
 }

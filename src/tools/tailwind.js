@@ -1,10 +1,10 @@
 /**
  * @module tailwind
- * CSS → Tailwind class mapping. Uses the `css` package for AST parsing
+ * CSS → Tailwind class mapping. Uses PostCSS for AST parsing
  * and a static dictionary (~230 entries) for class resolution.
  *
- * Shorthand properties (margin, padding) are expanded into directional
- * components via the `expandShorthand` helper before dictionary lookup.
+ * Shorthand properties (margin, padding, inset, overflow) are expanded into
+ * directional/axis components via `expandShorthand` before dictionary lookup.
  */
 
 const tailwindMap = {
@@ -380,20 +380,59 @@ export function splitTopLevelCssValues(value) {
 }
 
 const BOX_SIDES = ['top', 'right', 'bottom', 'left'];
+const SHORTHAND_LONGHAND_MAP = {
+    padding: BOX_SIDES.map((s) => `padding-${s}`),
+    margin: BOX_SIDES.map((s) => `margin-${s}`),
+    inset: BOX_SIDES,
+    overflow: ['overflow-x', 'overflow-y'],
+    flex: ['flex-grow', 'flex-shrink', 'flex-basis'],
+};
+const LONGHAND_TO_SHORTHAND = {};
+for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
+    for (const lh of longhands) {
+        LONGHAND_TO_SHORTHAND[lh] = shorthand;
+    }
+}
+
+const PROGRESSIVE_CSS_RE =
+    /\b(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|cqi|cqb|cqw|cqh)\b/i;
+
+function isSingleVarExpression(parts) {
+    return parts.length === 1 && /^var\s*\([\s\S]*\)$/i.test(parts[0]);
+}
 
 /**
- * Expands CSS shorthand properties (margin, padding, inset) into their directional components.
+ * Expands CSS shorthand properties (margin, padding, inset, overflow) into their directional/axis components.
+ * Single `var(...)` shorthands and `flex` shorthands are kept unexpanded to preserve runtime semantics.
  * @param {string} property
  * @param {string} rawValue
- * @returns {{ expanded: Array<{property: string, rawValue: string, lookupValue: string}>, fromShorthand: string | null }}
+ * @returns {{ expanded: Array<{property: string, rawValue: string, lookupValue: string}>, fromShorthand: string | null, unexpandedShorthand: boolean }}
  */
 function expandShorthand(property, rawValue) {
+    const normalizedLookup = rawValue.trim().replace(/\s+/g, ' ');
+
+    if (property === 'flex') {
+        return {
+            expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
+            fromShorthand: null,
+            unexpandedShorthand: true,
+        };
+    }
+
     if (property === 'margin' || property === 'padding' || property === 'inset') {
         const parts = splitTopLevelCssValues(rawValue.trim());
+        if (isSingleVarExpression(parts)) {
+            return {
+                expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
+                fromShorthand: null,
+                unexpandedShorthand: true,
+            };
+        }
         if (parts.length < 1 || parts.length > 4) {
             return {
-                expanded: [{ property, rawValue, lookupValue: rawValue.trim().replace(/\s+/g, ' ') }],
+                expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
                 fromShorthand: null,
+                unexpandedShorthand: false,
             };
         }
         let t, r, b, l;
@@ -421,12 +460,42 @@ function expandShorthand(property, rawValue) {
                 lookupValue: values[idx].trim().replace(/\s+/g, ' '),
             })),
             fromShorthand: property,
+            unexpandedShorthand: false,
+        };
+    }
+
+    if (property === 'overflow') {
+        const parts = splitTopLevelCssValues(rawValue.trim());
+        if (isSingleVarExpression(parts)) {
+            return {
+                expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
+                fromShorthand: null,
+                unexpandedShorthand: true,
+            };
+        }
+        if (parts.length === 1 || parts.length === 2) {
+            const x = parts[0];
+            const y = parts.length === 2 ? parts[1] : parts[0];
+            return {
+                expanded: [
+                    { property: 'overflow-x', rawValue: x, lookupValue: x.trim().replace(/\s+/g, ' ') },
+                    { property: 'overflow-y', rawValue: y, lookupValue: y.trim().replace(/\s+/g, ' ') },
+                ],
+                fromShorthand: 'overflow',
+                unexpandedShorthand: false,
+            };
+        }
+        return {
+            expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
+            fromShorthand: null,
+            unexpandedShorthand: false,
         };
     }
 
     return {
-        expanded: [{ property, rawValue, lookupValue: rawValue.trim().replace(/\s+/g, ' ') }],
+        expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
         fromShorthand: null,
+        unexpandedShorthand: false,
     };
 }
 
@@ -472,7 +541,7 @@ export function cssToTailwind(cssString) {
     }
 
     const declarations = [];
-    const preservedBlocks = [];
+    const preservedNodes = [];
 
     try {
         const root = postcss.parse(`* { ${cssString} }`);
@@ -481,41 +550,30 @@ export function cssToTailwind(cssString) {
         }
 
         const children = root.first.nodes || [];
-        const directDecls = [];
-        const directRules = [];
-
-        for (const node of children) {
-            if (node.type === 'decl') {
-                directDecls.push(node);
-            } else if (node.type === 'rule') {
-                directRules.push(node);
-            } else if (node.type === 'atrule') {
-                preservedBlocks.push(node.toString().trim());
-            }
-        }
 
         const collectDecl = (decl) => {
             const rawProp = String(decl.prop || '').trim();
             if (!rawProp) return;
             const isCustomProp = rawProp.startsWith('--');
             const prop = isCustomProp ? rawProp : rawProp.toLowerCase();
-            let rawVal = typeof decl.value === 'string' ? decl.value : '';
-            let important = Boolean(decl.important);
-            if (/\s*!important$/i.test(rawVal)) {
-                important = true;
-                rawVal = rawVal.replace(/\s*!important$/i, '').trimEnd();
-            }
+            const rawVal = typeof decl.value === 'string' ? decl.value : '';
+            const important = Boolean(decl.important);
             if (!isCustomProp && rawVal.trim().length === 0) return;
             declarations.push({ property: prop, rawValue: rawVal, important });
         };
 
-        for (const decl of directDecls) {
-            collectDecl(decl);
-        }
-
-        // Preserve nested rules, pseudo-class/pseudo-element rules, and distinct multi-selector rules verbatim.
-        for (const rule of directRules) {
-            preservedBlocks.push(rule.toString().trim());
+        for (const node of children) {
+            if (node.type === 'decl') {
+                collectDecl(node);
+            } else if (node.type === 'rule') {
+                preservedNodes.push(node.toString().trim());
+            } else if (node.type === 'atrule') {
+                let text = node.toString().trim();
+                if (!node.nodes && !text.endsWith(';')) {
+                    text += ';';
+                }
+                preservedNodes.push(text);
+            }
         }
     } catch {
         return { tailwind_classes: '', unmapped_css: [cssString] };
@@ -525,36 +583,112 @@ export function cssToTailwind(cssString) {
     const winning = new Map();
     let orderCounter = 0;
 
+    const upsertWinning = (item, decImportant, declOrder, subOrder, fromShorthand, unexpandedShorthand) => {
+        const existing = winning.get(item.property);
+        if (existing && existing.important && !decImportant) {
+            return;
+        }
+
+        let fallbacks = [];
+        if (
+            existing &&
+            existing.important === decImportant &&
+            !lookupTailwindClass(item.property, item.lookupValue) &&
+            PROGRESSIVE_CSS_RE.test(item.lookupValue)
+        ) {
+            fallbacks = [
+                ...(existing.fallbacks || []),
+                {
+                    property: existing.property,
+                    rawValue: existing.rawValue,
+                    important: existing.important,
+                    lastOrder: existing.lastOrder,
+                    subOrder: existing.subOrder,
+                },
+            ];
+        }
+
+        winning.set(item.property, {
+            property: item.property,
+            rawValue: item.rawValue,
+            lookupValue: item.lookupValue,
+            important: decImportant,
+            order: existing ? existing.order : declOrder,
+            lastOrder: declOrder,
+            subOrder,
+            fromShorthand,
+            unexpandedShorthand,
+            fallbacks,
+        });
+    };
+
     for (const dec of declarations) {
-        const { expanded, fromShorthand } = expandShorthand(dec.property, dec.rawValue);
+        const { expanded, fromShorthand, unexpandedShorthand } = expandShorthand(dec.property, dec.rawValue);
         const declOrder = orderCounter++;
 
-        for (const item of expanded) {
-            const existing = winning.get(item.property);
-            if (existing && existing.important && !dec.important) {
+        if (unexpandedShorthand) {
+            const existingShorthand = winning.get(dec.property);
+            if (existingShorthand && existingShorthand.important && !dec.important) {
                 continue;
             }
-            winning.set(item.property, {
-                property: item.property,
-                rawValue: item.rawValue,
-                lookupValue: item.lookupValue,
-                important: dec.important,
-                order: existing ? existing.order : declOrder,
-                lastOrder: declOrder,
-                fromShorthand,
-            });
+            const familyLonghands = SHORTHAND_LONGHAND_MAP[dec.property] || [];
+            for (const lh of familyLonghands) {
+                const existingLh = winning.get(lh);
+                if (existingLh && (!existingLh.important || dec.important)) {
+                    winning.delete(lh);
+                }
+            }
+            upsertWinning(expanded[0], dec.important, declOrder, 0, null, true);
+            continue;
+        }
+
+        if (fromShorthand && winning.has(fromShorthand)) {
+            const existingShorthand = winning.get(fromShorthand);
+            if (existingShorthand.important && !dec.important) {
+                continue;
+            }
+            winning.delete(fromShorthand);
+        }
+
+        const parentShorthand = !fromShorthand ? LONGHAND_TO_SHORTHAND[dec.property] : null;
+        if (parentShorthand && winning.has(parentShorthand)) {
+            const existingShorthand = winning.get(parentShorthand);
+            if (existingShorthand.important && !dec.important) {
+                continue;
+            }
+        }
+
+        for (let idx = 0; idx < expanded.length; idx++) {
+            upsertWinning(expanded[idx], dec.important, declOrder, idx, fromShorthand, false);
         }
     }
 
-    // Reconstruct emitted items in deterministic order, collapsing equal 4-side shorthands when clean.
+    // Detect active unexpanded shorthand <-> longhand conflicts and force both into ordered unmapped_css.
+    const forceUnmappedProps = new Set();
+    for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
+        if (!winning.has(shorthand)) continue;
+        const survivingLonghands = longhands.filter((lh) => winning.has(lh));
+        if (survivingLonghands.length > 0) {
+            forceUnmappedProps.add(shorthand);
+            for (const lh of survivingLonghands) {
+                forceUnmappedProps.add(lh);
+            }
+        }
+    }
+
+    // Reconstruct emitted items in deterministic order, collapsing equal shorthand families when clean.
     const emitted = [];
     const consumedProps = new Set();
 
     const tryCollapseFamily = (family, sideProps) => {
-        if (!sideProps.every((p) => winning.has(p) && !consumedProps.has(p))) {
+        if (winning.has(family)) return null;
+        if (!sideProps.every((p) => winning.has(p) && !consumedProps.has(p) && !forceUnmappedProps.has(p))) {
             return null;
         }
         const entries = sideProps.map((p) => winning.get(p));
+        if (entries.some((e) => e.fallbacks && e.fallbacks.length > 0)) {
+            return null;
+        }
         const first = entries[0];
         const allEqual = entries.every(
             (e) =>
@@ -564,26 +698,31 @@ export function cssToTailwind(cssString) {
         );
         if (!allEqual) return null;
 
-        // Collapse to shorthand if the shorthand maps in Tailwind OR all 4 sides originated from that shorthand
+        // Collapse to shorthand if the shorthand maps in Tailwind OR all sides originated from that shorthand
         const shorthandClass = lookupTailwindClass(family, first.lookupValue);
         const allFromFamily = entries.every((e) => e.fromShorthand === family);
         if (!shorthandClass && !allFromFamily) return null;
 
         for (const p of sideProps) consumedProps.add(p);
         const minOrder = Math.min(...entries.map((e) => e.order));
+        const maxLastOrder = Math.max(...entries.map((e) => e.lastOrder));
         return {
             property: family,
             rawValue: first.rawValue,
             lookupValue: first.lookupValue,
             important: first.important,
             order: minOrder,
+            lastOrder: maxLastOrder,
+            subOrder: 0,
+            fallbacks: [],
         };
     };
 
     const shorthandFamilies = [
-        { family: 'padding', sides: BOX_SIDES.map((s) => `padding-${s}`) },
-        { family: 'margin', sides: BOX_SIDES.map((s) => `margin-${s}`) },
-        { family: 'inset', sides: BOX_SIDES },
+        { family: 'padding', sides: SHORTHAND_LONGHAND_MAP.padding },
+        { family: 'margin', sides: SHORTHAND_LONGHAND_MAP.margin },
+        { family: 'inset', sides: SHORTHAND_LONGHAND_MAP.inset },
+        { family: 'overflow', sides: SHORTHAND_LONGHAND_MAP.overflow },
     ];
 
     for (const { family, sides } of shorthandFamilies) {
@@ -598,25 +737,40 @@ export function cssToTailwind(cssString) {
         emitted.push(entry);
     }
 
-    emitted.sort((a, b) => a.order - b.order);
+    emitted.sort((a, b) => (a.order - b.order) || (a.subOrder - b.subOrder));
 
     const classes = [];
-    const unmapped = [];
+    const unmappedDecls = [];
     const uniqueClasses = new Set();
 
     for (const item of emitted) {
-        const matchedClass = lookupTailwindClass(item.property, item.lookupValue);
+        const forcedUnmapped = forceUnmappedProps.has(item.property);
+        const matchedClass = forcedUnmapped ? undefined : lookupTailwindClass(item.property, item.lookupValue);
         if (matchedClass) {
             if (!uniqueClasses.has(matchedClass)) {
                 classes.push(matchedClass);
                 uniqueClasses.add(matchedClass);
             }
         } else {
-            unmapped.push(formatUnmappedDecl(item.property, item.rawValue, item.important));
+            for (const fb of item.fallbacks || []) {
+                unmappedDecls.push({
+                    css: formatUnmappedDecl(fb.property, fb.rawValue, fb.important),
+                    lastOrder: fb.lastOrder,
+                    subOrder: fb.subOrder,
+                });
+            }
+            unmappedDecls.push({
+                css: formatUnmappedDecl(item.property, item.rawValue, item.important),
+                lastOrder: item.lastOrder,
+                subOrder: item.subOrder,
+            });
         }
     }
 
-    for (const block of preservedBlocks) {
+    unmappedDecls.sort((a, b) => (a.lastOrder - b.lastOrder) || (a.subOrder - b.subOrder));
+
+    const unmapped = unmappedDecls.map((d) => d.css);
+    for (const block of preservedNodes) {
         unmapped.push(block);
     }
 
@@ -625,4 +779,3 @@ export function cssToTailwind(cssString) {
         unmapped_css: unmapped,
     };
 }
-

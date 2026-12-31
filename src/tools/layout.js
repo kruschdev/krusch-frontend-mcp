@@ -19,32 +19,138 @@ const ollamaConfig = {
 
 const SYSTEM_PROMPT = `You are an expert frontend developer. Analyze the provided HTML snippet and recommend the optimal CSS layout approach (Flexbox or Grid). Return the necessary CSS to make it responsive. Be concise.`;
 
-const TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g;
-const ATTR_RE = /\b(?:class|id|role|data-[a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+const NON_VISUAL_TAGS = new Set(['script', 'style', 'title']);
+const TARGET_ATTR_NAME_RE = /^(?:class|id|role|data-[a-z0-9_-]+)$/i;
 const GRID_KEYWORD_RE = /\b(?:grid|dashboard|gallery|cards|columns|matrix|table)\b/i;
 
+function normalizeAttrTokens(rawVal) {
+    return String(rawVal)
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/[_-]+/g, ' ');
+}
+
 function hasGridStructuralSignals(htmlString) {
-    const withoutComments = String(htmlString || '').replace(/<!--[\s\S]*?-->/g, '');
-    TAG_RE.lastIndex = 0;
-    let tagMatch;
-    while ((tagMatch = TAG_RE.exec(withoutComments)) !== null) {
-        const tagName = tagMatch[1].toLowerCase();
-        if (tagName === 'table') {
-            return true;
+    const html = String(htmlString || '');
+    const len = html.length;
+    let i = 0;
+
+    while (i < len) {
+        const lt = html.indexOf('<', i);
+        if (lt === -1) break;
+
+        // Skip HTML comments: <!-- ... -->
+        if (html.startsWith('<!--', lt)) {
+            const endComment = html.indexOf('-->', lt + 4);
+            if (endComment === -1) break;
+            i = endComment + 3;
+            continue;
         }
-        const attrs = tagMatch[2] || '';
-        ATTR_RE.lastIndex = 0;
-        let attrMatch;
-        while ((attrMatch = ATTR_RE.exec(attrs)) !== null) {
-            const rawVal = attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '';
-            const normalizedTokens = rawVal
-                .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-                .replace(/[_-]+/g, ' ');
-            if (GRID_KEYWORD_RE.test(normalizedTokens)) {
-                return true;
+
+        // Skip closing tags, declarations, processing instructions, or stray '<'
+        const nextCh = html[lt + 1];
+        if (!nextCh || !/[a-zA-Z]/.test(nextCh)) {
+            i = lt + 1;
+            continue;
+        }
+
+        // Read opening tag name
+        let pos = lt + 1;
+        while (pos < len && /[a-zA-Z0-9:-]/.test(html[pos])) {
+            pos++;
+        }
+        const tagName = html.slice(lt + 1, pos).toLowerCase();
+
+        // Tag name must terminate at whitespace, '/', or '>'
+        if (pos < len && !/[\s/>]/.test(html[pos])) {
+            i = pos;
+            continue;
+        }
+
+        const inspectAttrs = !NON_VISUAL_TAGS.has(tagName);
+        let foundTagEnd = false;
+        let isSelfClosing = false;
+        let hasSignal = tagName === 'table';
+
+        // Quote-aware attribute scan until unquoted '>'
+        while (pos < len) {
+            while (pos < len && /\s/.test(html[pos])) pos++;
+            if (pos >= len) break;
+
+            if (html[pos] === '>') {
+                foundTagEnd = true;
+                pos++;
+                break;
+            }
+            if (html[pos] === '/' && html[pos + 1] === '>') {
+                foundTagEnd = true;
+                isSelfClosing = true;
+                pos += 2;
+                break;
+            }
+            if (html[pos] === '/') {
+                pos++;
+                continue;
+            }
+
+            const nameStart = pos;
+            while (pos < len && !/[\s=/>"']/.test(html[pos])) pos++;
+            const attrName = html.slice(nameStart, pos);
+            if (attrName.length === 0) {
+                pos++;
+                continue;
+            }
+
+            while (pos < len && /\s/.test(html[pos])) pos++;
+            let attrVal = '';
+            if (pos < len && html[pos] === '=') {
+                pos++;
+                while (pos < len && /\s/.test(html[pos])) pos++;
+                if (pos < len && (html[pos] === '"' || html[pos] === "'")) {
+                    const quote = html[pos++];
+                    const valStart = pos;
+                    while (pos < len && html[pos] !== quote) {
+                        pos++;
+                    }
+                    attrVal = html.slice(valStart, pos);
+                    if (pos < len && html[pos] === quote) pos++;
+                } else {
+                    const valStart = pos;
+                    while (pos < len && !/[\s>]/.test(html[pos])) pos++;
+                    attrVal = html.slice(valStart, pos);
+                }
+            }
+
+            if (inspectAttrs && !hasSignal && TARGET_ATTR_NAME_RE.test(attrName)) {
+                const normalizedTokens = normalizeAttrTokens(attrVal);
+                if (GRID_KEYWORD_RE.test(normalizedTokens)) {
+                    hasSignal = true;
+                }
             }
         }
+
+        if (!foundTagEnd) {
+            break;
+        }
+        if (hasSignal) {
+            return true;
+        }
+
+        // Skip raw-text element bodies (<script>, <style>, <textarea>, <title>)
+        if (RAW_TEXT_TAGS.has(tagName) && !isSelfClosing) {
+            const closeRe = new RegExp(`</${tagName}(?=[\\s/>])[^>]*>`, 'i');
+            const closeMatch = closeRe.exec(html.slice(pos));
+            if (!closeMatch) {
+                break;
+            }
+            i = pos + closeMatch.index + closeMatch[0].length;
+            continue;
+        }
+
+        i = pos;
     }
+
     return false;
 }
 
@@ -108,4 +214,3 @@ export async function analyzeLayoutStructure(htmlString, options = {}) {
         return { error: `Failed to analyze layout: ${reason}` };
     }
 }
-

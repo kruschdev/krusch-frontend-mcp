@@ -27,33 +27,201 @@ const SYSTEM_PROMPT = `You are an expert CSS engineer. Given a component descrip
 
 Use modern CSS. Be specific with values (not generic). Output only valid CSS code blocks.`;
 
-const CODE_FENCE_RE = /```(?:css|scss)?[ \t]*\r?\n([\s\S]*?)```/gi;
+const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,})([^\r\n]*)$/;
+const CLOSE_FENCE_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
+const NEGATION_CLAUSE_RE =
+    /\b(?:no|without|avoid|disable|omit|exclude|remove)\s+(?:(?:any|a|an|the)\s+)?([^,.;!?]+)/g;
+const CONTRAST_SPLIT_RE = /\b(?:but|however|with|featuring|including|plus)\b/;
+const GLASS_TERM_RE = /\b(?:glass|glassmorphism|blur|frosted|translucent|backdrop)\b/;
+const HOVER_TERM_RE = /\b(?:hover|lift|interactive)\b/;
+
+function parseFencedBlocks(rawResponse) {
+    const lines = rawResponse.split(/\r?\n/);
+    const blocks = [];
+    let inFence = false;
+    let fenceLen = 0;
+    let fenceLang = '';
+    let currentLines = [];
+
+    for (const line of lines) {
+        if (!inFence) {
+            const openMatch = OPEN_FENCE_RE.exec(line);
+            if (openMatch && !openMatch[2].includes('`')) {
+                inFence = true;
+                fenceLen = openMatch[1].length;
+                const info = openMatch[2].trim();
+                fenceLang = info ? info.split(/\s+/)[0].toLowerCase() : '';
+                currentLines = [];
+            }
+            continue;
+        }
+
+        const closeMatch = CLOSE_FENCE_RE.exec(line);
+        if (closeMatch && closeMatch[1].length >= fenceLen) {
+            blocks.push({
+                lang: fenceLang,
+                content: currentLines.join('\n').trim(),
+            });
+            inFence = false;
+            fenceLen = 0;
+            fenceLang = '';
+            currentLines = [];
+            continue;
+        }
+
+        currentLines.push(line);
+    }
+
+    if (inFence) {
+        throw new Error('Unterminated markdown code fence');
+    }
+
+    return blocks;
+}
+
+function hasUnquotedScssVariable(text) {
+    let quote = null;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+            if (ch === '\\') {
+                i++;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '/' && text[i + 1] === '*') {
+            const end = text.indexOf('*/', i + 2);
+            if (end === -1) break;
+            i = end + 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '$' && i + 1 < text.length && /[A-Za-z_-]/.test(text[i + 1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function hasProseColonInSelector(selector) {
+    let quote = null;
+    let bracketDepth = 0;
+
+    for (let i = 0; i < selector.length; i++) {
+        const ch = selector[i];
+        if (quote) {
+            if (ch === '\\') {
+                i++;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '[') {
+            bracketDepth++;
+            continue;
+        }
+        if (ch === ']') {
+            if (bracketDepth > 0) bracketDepth--;
+            continue;
+        }
+        if (bracketDepth === 0 && ch === ':') {
+            const next = selector[i + 1];
+            if (next === undefined || /\s/.test(next)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function validateParsedStylesheet(root) {
+    let declCount = 0;
+
+    root.walkDecls((decl) => {
+        declCount++;
+        const prop = String(decl.prop || '').trim();
+        if (prop.startsWith('$')) {
+            throw new Error(`Unsupported SCSS variable declaration: '${prop}'`);
+        }
+        if (hasUnquotedScssVariable(String(decl.value || ''))) {
+            throw new Error(`Unsupported SCSS variable reference in declaration '${prop}'`);
+        }
+    });
+
+    root.walkAtRules((atRule) => {
+        if (hasUnquotedScssVariable(String(atRule.params || ''))) {
+            throw new Error(`Unsupported SCSS variable reference in at-rule '@${atRule.name}'`);
+        }
+    });
+
+    root.walkRules((rule) => {
+        const withoutComments = String(rule.selector || '').replace(/\/\*[\s\S]*?\*\//g, '');
+        if (hasProseColonInSelector(withoutComments)) {
+            throw new Error(`Invalid prose label in CSS selector: '${rule.selector.trim()}'`);
+        }
+
+        const lines = withoutComments
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+
+        if (lines.length > 1) {
+            for (let i = 0; i < lines.length - 1; i++) {
+                if (!lines[i].endsWith(',') && !lines[i + 1].startsWith(',')) {
+                    throw new Error(`Invalid multiline selector or prose preamble: '${lines[i]}'`);
+                }
+            }
+        }
+    });
+
+    if (declCount === 0) {
+        throw new Error('Empty CSS stylesheet: no rules or declarations found');
+    }
+}
 
 function extractAndValidateCss(rawResponse) {
     if (typeof rawResponse !== 'string' || rawResponse.trim().length === 0) {
         throw new Error('Empty response from LLM');
     }
 
-    const fencedBlocks = [];
-    CODE_FENCE_RE.lastIndex = 0;
-    let match;
-    while ((match = CODE_FENCE_RE.exec(rawResponse)) !== null) {
-        const block = match[1].trim();
-        if (block.length > 0) {
-            fencedBlocks.push(block);
-        }
-    }
+    const blocks = parseFencedBlocks(rawResponse);
+    let cleanedCss;
 
-    const cleanedCss = fencedBlocks.length > 0
-        ? fencedBlocks.join('\n\n')
-        : rawResponse.trim();
+    if (blocks.length > 0) {
+        const cssBlocks = blocks.filter((b) => b.lang === 'css' || b.lang === '');
+        if (cssBlocks.length === 0) {
+            throw new Error('No CSS code blocks found in LLM response');
+        }
+        const nonEmpty = cssBlocks.map((b) => b.content).filter((c) => c.length > 0);
+        if (nonEmpty.length === 0) {
+            throw new Error('Empty CSS block from LLM');
+        }
+        cleanedCss = nonEmpty.join('\n\n');
+    } else {
+        cleanedCss = rawResponse.trim();
+    }
 
     if (cleanedCss.length === 0) {
         throw new Error('Empty CSS block from LLM');
     }
 
+    if (/```/.test(cleanedCss)) {
+        throw new Error('Unexpected markdown code fence in CSS output');
+    }
+
     // Validate syntax via PostCSS; throws CssSyntaxError on malformed CSS
-    postcss.parse(cleanedCss);
+    const root = postcss.parse(cleanedCss);
+    validateParsedStylesheet(root);
 
     return cleanedCss;
 }
@@ -65,8 +233,21 @@ function extractAndValidateCss(rawResponse) {
  */
 export function buildDeterministicComponentCss(description) {
     const lower = String(description || '').toLowerCase();
-    const noGlass = /\b(?:opaque|without\s+blur|no\s+blur|no\s+glass)\b/.test(lower);
-    const noHover = /\b(?:non-interactive|no\s+hover|without\s+hover|static)\b/.test(lower);
+    let noGlass = /\bopaque\b/.test(lower);
+    let noHover = /\b(?:non-interactive|static)\b/.test(lower);
+
+    NEGATION_CLAUSE_RE.lastIndex = 0;
+    let negMatch;
+    while ((negMatch = NEGATION_CLAUSE_RE.exec(lower)) !== null) {
+        const clause = negMatch[1].split(CONTRAST_SPLIT_RE)[0];
+        if (GLASS_TERM_RE.test(clause)) {
+            noGlass = true;
+        }
+        if (HOVER_TERM_RE.test(clause)) {
+            noHover = true;
+        }
+    }
+
     const isGlass = !noGlass && /glass|blur|frosted|translucent/.test(lower);
     const isButton = /\bbutton\b|\bcta\b|\bpill\b/.test(lower);
     const hasHover = !noHover && (/hover|lift|interactive/.test(lower) || isButton);
