@@ -2019,3 +2019,168 @@ test('R06 tailwind (Astra P1 #5, Carbon P2 #4, Astra P2 #15): scientific notatio
         "width: var(--it\\'s, 10cqi);",
     ]);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 12. R08 Lens 2 Regression Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('R08 component-styles (Astra P1 #1, P1 #2, P2 #6, P2 #7; Carbon P2 #1): bounded path-wildcard detection, outside-quote escapes, and single-block commented fence with /docs/*', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    // Comment after earlier /*header*/ on same line must NOT be misclassified as a path wildcard
+    const afterHeaderComment = '/*header*/.live{color:green}/*\n```css\n.old{color:red}\n```\n*/';
+    t.mock.method(componentDeps, 'chat', async () => afterHeaderComment);
+    const resAfterHeader = await generateComponentStyles('card');
+    assert.strictEqual(resAfterHeader.css, afterHeaderComment);
+    assert.ok(resAfterHeader.css.includes('.live{color:green}'));
+    postcss.parse(resAfterHeader.css);
+
+    // Outside-quote escaped apostrophe before /* must NOT toggle quote mode
+    const escapedSelector1 = ".foo\\'bar/*\n```css\n.old{color:red}\n```\n*/{color:green}";
+    t.mock.method(componentDeps, 'chat', async () => escapedSelector1);
+    const resEsc1 = await generateComponentStyles('card');
+    assert.strictEqual(resEsc1.css, escapedSelector1);
+    assert.ok(resEsc1.css.includes('{color:green}'));
+    postcss.parse(resEsc1.css);
+
+    const escapedSelector2 = ".it\\'s /*\n```css\n.old{color:red}\n```\n*/ { color: green; }";
+    t.mock.method(componentDeps, 'chat', async () => escapedSelector2);
+    const resEsc2 = await generateComponentStyles('card');
+    assert.strictEqual(resEsc2.css, escapedSelector2);
+    assert.ok(resEsc2.css.includes('{ color: green; }'));
+    postcss.parse(resEsc2.css);
+
+    // Bare relative prose path wildcards extract fenced CSS cleanly
+    const barePathWithColon = 'Applies to docs/*:\n```css\n/* docs */\n.card{color:green}\n```';
+    t.mock.method(componentDeps, 'chat', async () => barePathWithColon);
+    const resBareColon = await generateComponentStyles('card');
+    assert.strictEqual(resBareColon.css, '/* docs */\n.card{color:green}');
+    postcss.parse(resBareColon.css);
+
+    const barePathNoColon = 'Applies to docs/*\n```css\n/* docs */\n.card{color:green}\n```';
+    t.mock.method(componentDeps, 'chat', async () => barePathNoColon);
+    const resBareNoColon = await generateComponentStyles('card');
+    assert.strictEqual(resBareNoColon.css, '/* docs */\n.card{color:green}');
+    postcss.parse(resBareNoColon.css);
+
+    // Single-block commented fence containing /docs/* passes (fenced and unfenced)
+    const fencedCommentedDocs = '```css\n/*\n```\nSee /docs/* for details\n*/\n.card{color:green}\n```';
+    t.mock.method(componentDeps, 'chat', async () => fencedCommentedDocs);
+    const resFencedDocs = await generateComponentStyles('card');
+    assert.strictEqual(resFencedDocs.css, '/*\n```\nSee /docs/* for details\n*/\n.card{color:green}');
+    postcss.parse(resFencedDocs.css);
+
+    const rawCommentedDocs = '/*\n```\nSee /docs/* for details\n*/\n.card{color:green}';
+    t.mock.method(componentDeps, 'chat', async () => rawCommentedDocs);
+    const resRawDocs = await generateComponentStyles('card');
+    assert.strictEqual(resRawDocs.css, rawCommentedDocs);
+    postcss.parse(resRawDocs.css);
+});
+
+test('R08 component-styles (Carbon P2 #2, Astra P2 #8): compound Unicode U+2019 selectors pass while prose apostrophe rejects', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const validCompound = [
+        'div.l\u2019été { color: red; }',
+        'button.l\u2019été { color: blue; }',
+        'a#l\u2019été { color: green; }',
+    ];
+    for (const good of validCompound) {
+        t.mock.method(componentDeps, 'chat', async () => good);
+        const res = await generateComponentStyles('card');
+        assert.strictEqual(res.css, good, `Expected compound Unicode selector to pass: ${good}`);
+        postcss.parse(res.css);
+    }
+
+    t.mock.method(componentDeps, 'chat', async () => 'Here\u2019s.card { color: red; }');
+    const rejected = await generateComponentStyles('card');
+    assert.ok(rejected.error, 'Expected Here\u2019s.card prose selector to be rejected');
+});
+
+test('R08 figma (Astra P1 #3, P1 #4, P2 #9; Carbon P2 #3): unified bottom-up CSS Values 4 math dimension inference and O(N) whole-alias memoization', () => {
+    const tokens = {
+        step2px: { $value: '10px' },
+        sinAsin: { $value: 'sin(asin(.5))' },
+        sinCalcDeg: { $value: 'sin(calc(30deg))' },
+        sinCalcSumDeg: { $value: 'sin(calc(30deg + 15deg))' },
+        sinPi: { $value: 'sin(pi)' },
+        signPx: { $value: 'sign(1px)' },
+        numDimRef: { $type: 'number', $value: 'calc({step2px}/2)' },
+        numCalcAsin: { $type: 'number', $value: 'calc(asin(0.5))' },
+        numCalcAsinDiv: { $type: 'number', $value: 'calc(asin(0.5)/2)' },
+        gradUnitless: {
+            $type: 'gradient',
+            $value: [
+                { color: '#111', position: '{sinAsin}' },
+                { color: '#222', position: '{sinCalcDeg}' },
+                { color: '#333', position: '{sinCalcSumDeg}' },
+                { color: '#444', position: '{sinPi}' },
+                { color: '#555', position: '{signPx}' },
+            ],
+        },
+        gradNonUnitless: {
+            $type: 'gradient',
+            $value: [
+                { color: '#111', position: '{numDimRef}' },
+                { color: '#222', position: '{numCalcAsin}' },
+                { color: '#333', position: '{numCalcAsinDiv}' },
+            ],
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+
+    assert.ok(
+        css.includes(
+            '--grad-unitless: #111 calc(var(--sin-asin) * 100%), #222 calc(var(--sin-calc-deg) * 100%), #333 calc(var(--sin-calc-sum-deg) * 100%), #444 calc(var(--sin-pi) * 100%), #555 calc(var(--sign-px) * 100%);'
+        )
+    );
+    assert.ok(
+        css.includes(
+            '--grad-non-unitless: #111 var(--num-dim-ref), #222 var(--num-calc-asin), #333 var(--num-calc-asin-div);'
+        )
+    );
+
+    // 3,000-edge whole-alias chain in reverse order (worst case without memoization)
+    const wholeAliasChain = {};
+    for (let i = 3000; i >= 1; i--) {
+        wholeAliasChain[`a${i}`] = { $value: `{a${i - 1}}` };
+    }
+    wholeAliasChain.a0 = { $value: '0.5' };
+    wholeAliasChain.grad = {
+        $type: 'gradient',
+        $value: [{ color: 'red', position: '{a3000}' }, { color: 'blue', position: '100%' }],
+    };
+
+    const t0 = performance.now();
+    const chainCss = generateCssVariables(JSON.stringify(wholeAliasChain));
+    const elapsedMs = performance.now() - t0;
+    postcss.parse(chainCss);
+    assert.ok(
+        elapsedMs < 150,
+        `Expected 3,000-edge whole-alias chain to complete in <150ms, took ${elapsedMs.toFixed(2)}ms`
+    );
+    assert.ok(chainCss.includes('--grad: red calc(var(--a3000) * 100%), blue 100%;'));
+});
+
+test('R08 tailwind (Astra P1 #5, Astra P2 #10): CSS escape decoding for progressive units/functions without fake numeric boundaries', () => {
+    const escapedUnitIdent = cssToTailwind('width: 100%; width: 1e2c\\qi;');
+    assert.strictEqual(escapedUnitIdent.tailwind_classes, '');
+    assert.deepStrictEqual(escapedUnitIdent.unmapped_css, ['width: 100%;', 'width: 1e2c\\qi;']);
+
+    const escapedUnitHex = cssToTailwind('width: 100%; width: 1e2c\\71 i;');
+    assert.strictEqual(escapedUnitHex.tailwind_classes, '');
+    assert.deepStrictEqual(escapedUnitHex.unmapped_css, ['width: 100%;', 'width: 1e2c\\71 i;']);
+
+    const escapedFnHex = cssToTailwind('color: #3b82f6; color: \\63 olor-mix(in srgb, red, blue);');
+    assert.strictEqual(escapedFnHex.tailwind_classes, '');
+    assert.deepStrictEqual(escapedFnHex.unmapped_css, [
+        'color: #3b82f6;',
+        'color: \\63 olor-mix(in srgb, red, blue);',
+    ]);
+
+    const escapedNonLetterAttr = cssToTailwind('content: "a"; content: attr(data-x\\\'10dvh);');
+    assert.strictEqual(escapedNonLetterAttr.tailwind_classes, '');
+    assert.deepStrictEqual(escapedNonLetterAttr.unmapped_css, ['content: attr(data-x\\\'10dvh);']);
+});

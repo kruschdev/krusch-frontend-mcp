@@ -142,11 +142,13 @@ function parseFencedBlocks(rawResponse) {
 
             let quote = multilineQuote;
             let staysOpen = false;
+            let lastCommentEnd = 0;
             for (let i = 0; i < line.length; i++) {
                 const ch = line[i];
                 if (inBlockComment) {
                     if (ch === '*' && line[i + 1] === '/') {
                         inBlockComment = false;
+                        lastCommentEnd = i + 2;
                         i++;
                     }
                     continue;
@@ -163,6 +165,10 @@ function parseFencedBlocks(rawResponse) {
                     if (ch === quote) {
                         quote = null;
                     }
+                    continue;
+                }
+                if (ch === '\\') {
+                    i++;
                     continue;
                 }
                 if (ch === '`') {
@@ -190,13 +196,37 @@ function parseFencedBlocks(rawResponse) {
                 }
                 if (ch === '/' && line[i + 1] === '*') {
                     let tokStart = i;
-                    while (tokStart > 0 && !/\s/.test(line[tokStart - 1])) {
+                    while (tokStart > lastCommentEnd && !/[\s{};,()>+~'"`]/.test(line[tokStart - 1])) {
                         tokStart--;
                     }
                     const prefix = line.slice(tokStart, i);
-                    const isPathWildcard =
+                    const nextAfterStar = i + 2 < line.length ? line[i + 2] : '';
+                    const isExplicitPathPrefix =
                         prefix.length > 0 &&
                         /^(?:https?:\/\/|\.{0,2}\/|~\/|[A-Za-z_][A-Za-z0-9_.-]*\/)/.test(prefix);
+                    const isBareProsePath =
+                        prefix.length > 0 &&
+                        /^[A-Za-z_][A-Za-z0-9_-]*$/.test(prefix) &&
+                        (/^[:,.)?!]$/.test(nextAfterStar) ||
+                            (tokStart > lastCommentEnd &&
+                                /\s/.test(line[tokStart - 1]) &&
+                                (() => {
+                                    const gIdx = lineStart + i;
+                                    const cIdx = rawResponse.indexOf('*/', gIdx + 2);
+                                    if (cIdx === -1) return false;
+                                    const seg = rawResponse.slice(gIdx + 2, cIdx);
+                                    let sawOpen = false;
+                                    for (const sLine of seg.split(/\r?\n/)) {
+                                        if (!sawOpen) {
+                                            const om = OPEN_FENCE_RE.exec(sLine);
+                                            if (om && !om[2].includes('`')) sawOpen = true;
+                                        } else if (sLine.includes('/*')) {
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                })()));
+                    const isPathWildcard = isExplicitPathPrefix || isBareProsePath;
                     if (!isPathWildcard) {
                         const globalIdx = lineStart + i;
                         if (rawResponse.indexOf('*/', globalIdx + 2) !== -1) {
@@ -234,19 +264,15 @@ function parseFencedBlocks(rawResponse) {
             const commentCloseIdx = rawResponse.indexOf('*/', lineStart);
             if (nlIdx !== -1 && commentCloseIdx >= nlIdx + 1) {
                 const between = rawResponse.slice(nlIdx + 1, commentCloseIdx);
-                const hasNestedCommentStart = between.includes('/*');
                 let hasOpenFenceBetween = false;
-                if (!hasNestedCommentStart) {
-                    for (const betweenLine of between.split(/\r?\n/)) {
-                        const openMatch = OPEN_FENCE_RE.exec(betweenLine);
-                        if (openMatch && !openMatch[2].includes('`')) {
-                            hasOpenFenceBetween = true;
-                            break;
-                        }
+                for (const betweenLine of between.split(/\r?\n/)) {
+                    const openMatch = OPEN_FENCE_RE.exec(betweenLine);
+                    if (openMatch && !openMatch[2].includes('`')) {
+                        hasOpenFenceBetween = true;
+                        break;
                     }
                 }
                 if (
-                    !hasNestedCommentStart &&
                     !hasOpenFenceBetween &&
                     hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen)
                 ) {
@@ -499,12 +525,14 @@ function hasUnquotedApostrophe(line, initialParenDepth = 0) {
             if (bracketDepth === 0 && parenDepth === 0) {
                 if (ch === '\u2019') {
                     let tokStart = i;
-                    while (tokStart > 0 && !/[\s,>+~()[\]]/.test(line[tokStart - 1])) {
+                    while (tokStart > 0 && !/[\s,>+~()[\].#:]/.test(line[tokStart - 1])) {
                         tokStart--;
                     }
-                    const lead = line[tokStart];
-                    if (lead === '.' || lead === '#' || lead === ':') {
-                        continue;
+                    if (tokStart > 0) {
+                        const lead = line[tokStart - 1];
+                        if (lead === '.' || lead === '#' || lead === ':') {
+                            continue;
+                        }
                     }
                 }
                 return true;

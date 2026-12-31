@@ -1118,6 +1118,8 @@ export function generateCssVariables(tokensJsonStr) {
         expandedEntries.push(entry);
     };
 
+    const aliasTargetMemo = new Map();
+
     for (const token of flatTokens) {
         if (expandedByToken.has(token)) {
             const { entries } = expandedByToken.get(token);
@@ -1132,12 +1134,18 @@ export function generateCssVariables(tokensJsonStr) {
         const immediateTarget = lookupPathMap(initialRef, tokenByRawPath, tokenByNormPath);
         let cursor = immediateTarget;
         const visited = new Set([token.name]);
+        const chain = [token];
 
         while (cursor && !expandedByToken.has(cursor)) {
             if (visited.has(cursor.name)) {
                 throw new Error(`Circular token alias reference detected involving '--${cursor.name}'`);
             }
+            if (aliasTargetMemo.has(cursor)) {
+                cursor = aliasTargetMemo.get(cursor);
+                break;
+            }
             visited.add(cursor.name);
+            chain.push(cursor);
             const nextMatch =
                 typeof cursor.value === 'string' ? WHOLE_ALIAS_RE.exec(cursor.value.trim()) : null;
             if (!nextMatch) break;
@@ -1146,6 +1154,10 @@ export function generateCssVariables(tokensJsonStr) {
 
         if (cursor && visited.has(cursor.name)) {
             throw new Error(`Circular token alias reference detected involving '--${cursor.name}'`);
+        }
+
+        for (const node of chain) {
+            aliasTargetMemo.set(node, cursor);
         }
 
         const resolvedExpansion = cursor ? expandedByToken.get(cursor) : null;
@@ -1185,21 +1197,255 @@ export function generateCssVariables(tokensJsonStr) {
     }
 
     const UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-    const HAS_CSS_UNIT_RE =
-        /%|(?:\d|\.)\s*(?:px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)\b/i;
-    const INVERSE_TRIG_FN_RE = /^(?:asin|acos|atan|atan2)\s*\(/i;
-    const UNITLESS_MATH_FN_RE =
-        /^(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp)\s*\([\s\S]*\)$/i;
-    const UNITLESS_MATH_KEYWORD_RE =
-        /\b(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp|pi|e|infinity|nearest|up|down|to-zero)\b/gi;
     const ANGLE_LITERAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:deg|rad|grad|turn)$/i;
-    const ANGLE_UNIT_TEST_RE = /(?:\d|\.)\s*(?:deg|rad|grad|turn)\b/i;
-    const ANGLE_UNIT_STRIP_RE = /(?:\d|\.)\s*(?:deg|rad|grad|turn)\b/gi;
-    const SCI_NUM_STRIP_RE = /(?:\d+\.?\d*|\.\d+)e[+-]?\d+/gi;
-    const TRIG_INNER_RE = /\b(?:sin|cos|tan)\s*\(([^()]*)\)/gi;
+    const DIM_LITERAL_RE =
+        /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:%|px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)$/i;
+    const CSS_MATH_OUTER_RE =
+        /^(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\s*\([\s\S]*\)$/i;
+    const ANGLE_UNIT_NAME_RE = /^(?:deg|rad|grad|turn)$/i;
+    const DIM_UNIT_NAME_RE =
+        /^(?:px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)$/i;
+    const NUMBER_CONSTANTS = new Set(['pi', 'e', 'infinity']);
+    const ROUNDING_STRATEGIES = new Set(['nearest', 'up', 'down', 'to-zero']);
+    const SAME_KIND_MATH_FNS = new Set(['min', 'max', 'clamp', 'mod', 'rem', 'abs', 'hypot']);
+    const TRIG_FNS = new Set(['sin', 'cos', 'tan']);
+    const INV_TRIG_FNS = new Set(['asin', 'acos', 'atan']);
+    const NUMBER_ONLY_MATH_FNS = new Set(['pow', 'sqrt', 'log', 'exp']);
+
+    const applyMulDiv = (lhs, op, rhs) => {
+        if (lhs === 'other' || rhs === 'other') return 'other';
+        if (op === '*') {
+            if (lhs === 'number' && rhs === 'number') return 'number';
+            if ((lhs === 'angle' && rhs === 'number') || (lhs === 'number' && rhs === 'angle')) {
+                return 'angle';
+            }
+            if ((lhs === 'dimension' && rhs === 'number') || (lhs === 'number' && rhs === 'dimension')) {
+                return 'dimension';
+            }
+            return 'other';
+        }
+        // op === '/'
+        if (lhs === 'number' && rhs === 'number') return 'number';
+        if (lhs === 'angle' && rhs === 'number') return 'angle';
+        if (lhs === 'angle' && rhs === 'angle') return 'number';
+        if (lhs === 'dimension' && rhs === 'number') return 'dimension';
+        if (lhs === 'dimension' && rhs === 'dimension') return 'number';
+        return 'other';
+    };
+
+    const evalFlatArith = (tokens) => {
+        if (!tokens || tokens.length === 0) return 'other';
+        const operands = [];
+        const ops = [];
+        let idx = 0;
+
+        while (idx < tokens.length) {
+            while (
+                idx < tokens.length &&
+                tokens[idx].type === 'op' &&
+                (tokens[idx].value === '+' || tokens[idx].value === '-')
+            ) {
+                idx++;
+            }
+            if (idx >= tokens.length || tokens[idx].type !== 'val') {
+                return 'other';
+            }
+            operands.push(tokens[idx].kind);
+            idx++;
+            if (idx < tokens.length) {
+                if (tokens[idx].type !== 'op') {
+                    return 'other';
+                }
+                ops.push(tokens[idx].value);
+                idx++;
+                if (idx >= tokens.length) {
+                    return 'other';
+                }
+            }
+        }
+
+        if (operands.length === 0) return 'other';
+
+        const terms = [operands[0]];
+        for (let i = 0; i < ops.length; i++) {
+            const op = ops[i];
+            const rhs = operands[i + 1];
+            if (op === '*' || op === '/') {
+                terms[terms.length - 1] = applyMulDiv(terms[terms.length - 1], op, rhs);
+            } else {
+                terms.push(rhs);
+            }
+        }
+
+        const first = terms[0];
+        if (first === 'other') return 'other';
+        for (let i = 1; i < terms.length; i++) {
+            if (terms[i] !== first) return 'other';
+        }
+        return first;
+    };
+
+    const evalMathFn = (fn, rawArgs) => {
+        if (fn === '' || fn === 'calc') {
+            return rawArgs.length === 1 ? evalFlatArith(rawArgs[0]) : 'other';
+        }
+        if (fn === 'round') {
+            let valueArgs = rawArgs;
+            if (
+                rawArgs.length >= 2 &&
+                rawArgs[0].length === 1 &&
+                rawArgs[0][0].type === 'strategy'
+            ) {
+                valueArgs = rawArgs.slice(1);
+            }
+            if (valueArgs.length < 1 || valueArgs.length > 2) return 'other';
+            const firstKind = evalFlatArith(valueArgs[0]);
+            if (firstKind === 'other') return 'other';
+            for (let i = 1; i < valueArgs.length; i++) {
+                if (evalFlatArith(valueArgs[i]) !== firstKind) return 'other';
+            }
+            return firstKind;
+        }
+        if (SAME_KIND_MATH_FNS.has(fn)) {
+            if (rawArgs.length < 1) return 'other';
+            const firstKind = evalFlatArith(rawArgs[0]);
+            if (firstKind === 'other') return 'other';
+            for (let i = 1; i < rawArgs.length; i++) {
+                if (evalFlatArith(rawArgs[i]) !== firstKind) return 'other';
+            }
+            return firstKind;
+        }
+        if (fn === 'sign') {
+            if (rawArgs.length !== 1) return 'other';
+            const k = evalFlatArith(rawArgs[0]);
+            return k === 'number' || k === 'angle' || k === 'dimension' ? 'number' : 'other';
+        }
+        if (TRIG_FNS.has(fn)) {
+            if (rawArgs.length !== 1) return 'other';
+            const k = evalFlatArith(rawArgs[0]);
+            return k === 'number' || k === 'angle' ? 'number' : 'other';
+        }
+        if (INV_TRIG_FNS.has(fn)) {
+            if (rawArgs.length !== 1) return 'other';
+            return evalFlatArith(rawArgs[0]) === 'number' ? 'angle' : 'other';
+        }
+        if (fn === 'atan2') {
+            if (rawArgs.length !== 2) return 'other';
+            const k0 = evalFlatArith(rawArgs[0]);
+            const k1 = evalFlatArith(rawArgs[1]);
+            return k0 !== 'other' && k0 === k1 ? 'angle' : 'other';
+        }
+        if (NUMBER_ONLY_MATH_FNS.has(fn)) {
+            if (rawArgs.length < 1) return 'other';
+            for (let i = 0; i < rawArgs.length; i++) {
+                if (evalFlatArith(rawArgs[i]) !== 'number') return 'other';
+            }
+            return 'number';
+        }
+        return 'other';
+    };
+
+    const inferCssMathDimKind = (expr) => {
+        const numRe = /(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/iy;
+        const identRe = /[A-Za-z_][A-Za-z0-9_-]*/y;
+        const frames = [{ fn: '', args: [[]] }];
+        const len = expr.length;
+        let pos = 0;
+
+        while (pos < len) {
+            const ch = expr[pos];
+            if (/\s/.test(ch)) {
+                pos++;
+                continue;
+            }
+            if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+                const curArgs = frames[frames.length - 1].args;
+                curArgs[curArgs.length - 1].push({ type: 'op', value: ch });
+                pos++;
+                continue;
+            }
+            if (ch === ',') {
+                if (frames.length <= 1) return 'other';
+                frames[frames.length - 1].args.push([]);
+                pos++;
+                continue;
+            }
+            if (ch === '(') {
+                frames.push({ fn: '', args: [[]] });
+                pos++;
+                continue;
+            }
+            if (ch === ')') {
+                if (frames.length <= 1) return 'other';
+                const completed = frames.pop();
+                const kind = evalMathFn(completed.fn, completed.args);
+                const parentArgs = frames[frames.length - 1].args;
+                parentArgs[parentArgs.length - 1].push({ type: 'val', kind });
+                pos++;
+                continue;
+            }
+            if ((ch >= '0' && ch <= '9') || ch === '.') {
+                numRe.lastIndex = pos;
+                const nm = numRe.exec(expr);
+                if (!nm) return 'other';
+                pos = numRe.lastIndex;
+                let kind = 'number';
+                if (pos < len && expr[pos] === '%') {
+                    kind = 'dimension';
+                    pos++;
+                } else if (pos < len && /[A-Za-z_]/.test(expr[pos])) {
+                    identRe.lastIndex = pos;
+                    const um = identRe.exec(expr);
+                    if (!um) return 'other';
+                    pos = identRe.lastIndex;
+                    if (ANGLE_UNIT_NAME_RE.test(um[0])) {
+                        kind = 'angle';
+                    } else if (DIM_UNIT_NAME_RE.test(um[0])) {
+                        kind = 'dimension';
+                    } else {
+                        kind = 'other';
+                    }
+                }
+                const curArgs = frames[frames.length - 1].args;
+                curArgs[curArgs.length - 1].push({ type: 'val', kind });
+                continue;
+            }
+            if (/[A-Za-z_]/.test(ch)) {
+                identRe.lastIndex = pos;
+                const im = identRe.exec(expr);
+                if (!im) return 'other';
+                pos = identRe.lastIndex;
+                const lower = im[0].toLowerCase();
+                let lookPos = pos;
+                while (lookPos < len && /\s/.test(expr[lookPos])) {
+                    lookPos++;
+                }
+                if (lookPos < len && expr[lookPos] === '(') {
+                    frames.push({ fn: lower, args: [[]] });
+                    pos = lookPos + 1;
+                    continue;
+                }
+                const curArgs = frames[frames.length - 1].args;
+                if (NUMBER_CONSTANTS.has(lower)) {
+                    curArgs[curArgs.length - 1].push({ type: 'val', kind: 'number' });
+                } else if (ROUNDING_STRATEGIES.has(lower)) {
+                    curArgs[curArgs.length - 1].push({ type: 'strategy' });
+                } else {
+                    curArgs[curArgs.length - 1].push({ type: 'val', kind: 'other' });
+                }
+                continue;
+            }
+            return 'other';
+        }
+
+        if (frames.length !== 1 || frames[0].args.length !== 1) return 'other';
+        const topTokens = frames[0].args[0];
+        if (topTokens.length !== 1 || topTokens[0].type !== 'val') return 'other';
+        return topTokens[0].kind;
+    };
 
     const terminalMemo = new Map();
-    const unitlessMemo = new Map();
+    const dimKindMemo = new Map();
 
     const resolveTerminalEntry = (startVarName) => {
         if (terminalMemo.has(startVarName)) {
@@ -1248,10 +1494,10 @@ export function generateCssVariables(tokensJsonStr) {
         return refs;
     };
 
-    const isUnitlessNumericTerminal = (startTerminal) => {
-        if (!startTerminal) return false;
-        if (unitlessMemo.has(startTerminal.varName)) {
-            return unitlessMemo.get(startTerminal.varName);
+    const resolveDimKind = (startTerminal) => {
+        if (!startTerminal) return 'other';
+        if (dimKindMemo.has(startTerminal.varName)) {
+            return dimKindMemo.get(startTerminal.varName);
         }
 
         const stack = [{ node: startTerminal, expanded: false }];
@@ -1263,35 +1509,39 @@ export function generateCssVariables(tokensJsonStr) {
             const varName = node.varName;
 
             if (!frame.expanded) {
-                if (unitlessMemo.has(varName)) {
+                if (dimKindMemo.has(varName)) {
                     stack.pop();
                     continue;
                 }
                 if (isStringType(node.type)) {
-                    unitlessMemo.set(varName, false);
+                    dimKindMemo.set(varName, 'other');
                     stack.pop();
                     continue;
                 }
                 const raw = node.rawValue.trim();
-                if (UNITLESS_NUMBER_RE.test(raw)) {
-                    unitlessMemo.set(varName, true);
-                    stack.pop();
-                    continue;
-                }
                 const normType = String(node.type || '').trim().toLowerCase();
-                if (normType === 'number') {
-                    if (INVERSE_TRIG_FN_RE.test(raw)) {
-                        unitlessMemo.set(varName, false);
-                    } else {
-                        const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
-                        const rawWithoutRefs = raw.replace(aliasRe, '1');
-                        unitlessMemo.set(varName, !HAS_CSS_UNIT_RE.test(rawWithoutRefs));
-                    }
+                if (UNITLESS_NUMBER_RE.test(raw)) {
+                    dimKindMemo.set(varName, 'number');
                     stack.pop();
                     continue;
                 }
-                if (!((!normType || normType === 'unknown') && UNITLESS_MATH_FN_RE.test(raw))) {
-                    unitlessMemo.set(varName, false);
+                if (ANGLE_LITERAL_RE.test(raw)) {
+                    dimKindMemo.set(varName, 'angle');
+                    stack.pop();
+                    continue;
+                }
+                if (DIM_LITERAL_RE.test(raw)) {
+                    dimKindMemo.set(varName, 'dimension');
+                    stack.pop();
+                    continue;
+                }
+                if (
+                    !(
+                        (normType === 'number' || !normType || normType === 'unknown') &&
+                        CSS_MATH_OUTER_RE.test(raw)
+                    )
+                ) {
+                    dimKindMemo.set(varName, normType === 'dimension' ? 'dimension' : 'other');
                     stack.pop();
                     continue;
                 }
@@ -1304,7 +1554,7 @@ export function generateCssVariables(tokensJsonStr) {
                     const refTerminal = refTerminals[i];
                     if (
                         refTerminal &&
-                        !unitlessMemo.has(refTerminal.varName) &&
+                        !dimKindMemo.has(refTerminal.varName) &&
                         !inProgress.has(refTerminal.varName) &&
                         !pushedForNode.has(refTerminal.varName)
                     ) {
@@ -1317,66 +1567,29 @@ export function generateCssVariables(tokensJsonStr) {
 
             stack.pop();
             inProgress.delete(varName);
-            if (unitlessMemo.has(varName)) {
+            if (dimKindMemo.has(varName)) {
                 continue;
             }
 
             const raw = node.rawValue.trim();
-            let allRefsValid = true;
             const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
             const substituted = raw.replace(aliasRe, (_match, ref) => {
                 const refVar = lookupPathMap(ref, rawPathToVar, normPathToVar);
                 const refTerminal = refVar ? resolveTerminalEntry(refVar) : null;
-                if (refTerminal && unitlessMemo.get(refTerminal.varName) === true) {
-                    return '1';
-                }
-                if (refTerminal && ANGLE_LITERAL_RE.test(refTerminal.rawValue.trim())) {
-                    return '1deg';
-                }
-                allRefsValid = false;
-                return '1';
+                const refKind = refTerminal ? dimKindMemo.get(refTerminal.varName) : 'other';
+                if (refKind === 'number') return '1';
+                if (refKind === 'angle') return '1deg';
+                if (refKind === 'dimension') return '1px';
+                return '__other__';
             });
 
-            if (!allRefsValid) {
-                unitlessMemo.set(varName, false);
-                continue;
-            }
-
-            let collapsed = substituted;
-            for (let pass = 0; pass < 16; pass++) {
-                const nextCollapsed = collapsed.replace(TRIG_INNER_RE, (fullMatch, inner) => {
-                    if (HAS_CSS_UNIT_RE.test(inner)) {
-                        return fullMatch;
-                    }
-                    const cleanedInner = inner
-                        .replace(SCI_NUM_STRIP_RE, '1')
-                        .replace(ANGLE_UNIT_STRIP_RE, '1')
-                        .replace(UNITLESS_MATH_KEYWORD_RE, '');
-                    if (/^[0-9.+\-*/(),\s]+$/.test(cleanedInner) && /\d/.test(cleanedInner)) {
-                        return '1';
-                    }
-                    return fullMatch;
-                });
-                if (nextCollapsed === collapsed) break;
-                collapsed = nextCollapsed;
-            }
-
-            if (HAS_CSS_UNIT_RE.test(collapsed) || ANGLE_UNIT_TEST_RE.test(collapsed)) {
-                unitlessMemo.set(varName, false);
-                continue;
-            }
-
-            const remainder = collapsed
-                .replace(SCI_NUM_STRIP_RE, '1')
-                .replace(UNITLESS_MATH_KEYWORD_RE, '');
-            unitlessMemo.set(
-                varName,
-                /^[0-9.+\-*/(),\s]+$/.test(remainder) && /\d/.test(remainder)
-            );
+            dimKindMemo.set(varName, inferCssMathDimKind(substituted));
         }
 
-        return Boolean(unitlessMemo.get(startTerminal.varName));
+        return dimKindMemo.get(startTerminal.varName) || 'other';
     };
+
+    const isUnitlessNumericTerminal = (terminal) => resolveDimKind(terminal) === 'number';
 
     const formatGradientPositionAlias = (posRef) => {
         const targetVar = resolveAliasTarget(posRef, rawPathToVar, normPathToVar);

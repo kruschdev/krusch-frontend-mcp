@@ -422,9 +422,35 @@ function stripQuotedAndCustomPropTokens(rawValue) {
         }
         if (ch === '\\') {
             if (i + 1 < len) {
-                i++;
+                const next = rawValue[i + 1];
+                if (next === '\n' || next === '\r' || next === '\f') {
+                    out += '_';
+                    continue;
+                }
+                let decoded = '';
+                if (/[0-9a-fA-F]/.test(next)) {
+                    let hexEnd = i + 2;
+                    while (hexEnd < len && hexEnd - (i + 1) < 6 && /[0-9a-fA-F]/.test(rawValue[hexEnd])) {
+                        hexEnd++;
+                    }
+                    const cp = parseInt(rawValue.slice(i + 1, hexEnd), 16);
+                    if (cp > 0 && cp <= 0x10ffff) {
+                        decoded = String.fromCodePoint(cp);
+                    }
+                    if (hexEnd < len && rawValue[hexEnd] === '\r' && rawValue[hexEnd + 1] === '\n') {
+                        hexEnd += 2;
+                    } else if (hexEnd < len && /[ \t\n\r\f]/.test(rawValue[hexEnd])) {
+                        hexEnd++;
+                    }
+                    i = hexEnd - 1;
+                } else {
+                    decoded = next;
+                    i++;
+                }
+                out += /^[A-Za-z]$/.test(decoded) ? decoded : '_';
+            } else {
+                out += '_';
             }
-            out += ' ';
             continue;
         }
         if (
