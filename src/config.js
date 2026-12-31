@@ -23,9 +23,9 @@ const __dirname = dirname(__filename);
 export const MEMORY_DB_PATH = envOr('MEMORY_DB_PATH', join(__dirname, '..', 'memory.db'));
 
 const primaryOllamaUrl = envOr('OLLAMA_URL', 'http://localhost:11434');
-const configuredOllamaNodes = envOr('OLLAMA_NODES', '').split(',').filter(Boolean);
-// Deterministic fallback: derive default node host from primary OLLAMA_URL once during evaluation (ARCH-02).
-const defaultOllamaNode = primaryOllamaUrl.replace(/^https?:\/\//, '').replace(/\/$/, '');
+const configuredOllamaNodes = envOr('OLLAMA_NODES', '').split(',').map((s) => s.trim()).filter(Boolean);
+// Deterministic fallback: derive default node URL from primary OLLAMA_URL once during evaluation (ARCH-02).
+const defaultOllamaNode = primaryOllamaUrl.trim().replace(/\/+$/, '');
 const ollamaNodes = configuredOllamaNodes.length ? configuredOllamaNodes : [defaultOllamaNode];
 
 export const config = {

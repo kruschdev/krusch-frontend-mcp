@@ -8,12 +8,12 @@ import { seedRules } from './seed-utils.js';
 const DESIGN_RULES = [
     // ── WCAG Accessibility ──────────────────────────────────────────────────
     {
-        content: 'WCAG AA requires a minimum contrast ratio of 4.5:1 for normal text and 3:1 for large text (18px+ or 14px+ bold). WCAG AAA requires 7:1 for normal text.',
+        content: 'WCAG AA requires a minimum contrast ratio of 4.5:1 for normal text and 3:1 for large text (18pt (~24px) regular or 14pt (~18.7px) bold). WCAG AAA requires 7:1 for normal text and 4.5:1 for large text.',
         metadata: { category: 'accessibility', standard: 'WCAG 2.1', priority: 'critical', paradigm: 'universal' }
     },
     {
-        content: 'Interactive elements (buttons, links, inputs) must have a minimum touch target size of 44x44 CSS pixels per WCAG 2.5.5.',
-        metadata: { category: 'accessibility', standard: 'WCAG 2.1', priority: 'critical', paradigm: 'universal' }
+        content: 'Interactive elements (buttons, links, inputs) should target a minimum touch target size of 44x44 CSS pixels per WCAG 2.1 SC 2.5.5 (Level AAA, with standard inline, essential, equivalent, and user-agent exceptions); WCAG 2.2 SC 2.5.8 (Level AA) sets the minimum target size at 24x24 CSS pixels.',
+        metadata: { category: 'accessibility', standard: 'WCAG 2.1 / 2.2', priority: 'critical', paradigm: 'universal' }
     },
     {
         content: 'Color must not be the only visual means of conveying information. Use icons, text labels, or patterns alongside color to indicate state (error, success, warning).',

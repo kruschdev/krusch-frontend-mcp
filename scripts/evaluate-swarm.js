@@ -15,12 +15,34 @@ export function parseToolJson(rawText, label = 'rulesResponse') {
     }
 }
 
+const FORWARDED_ENV_KEYS = [
+    'MEMORY_DB_PATH',
+    'OLLAMA_URL',
+    'OLLAMA_NODES',
+    'EMBED_MODEL',
+    'EMBED_DIMENSION',
+    'LLM_MODEL',
+    'LLM_TIMEOUT_MS',
+    'DEBUG',
+];
+
+export function buildChildEnv(baseEnv = process.env) {
+    const childEnv = { ...baseEnv };
+    for (const key of FORWARDED_ENV_KEYS) {
+        if (baseEnv[key] !== undefined) {
+            childEnv[key] = baseEnv[key];
+        }
+    }
+    return childEnv;
+}
+
 export async function runSwarmEvaluation(deps = {}) {
     console.log("🚀 Starting Swarm Evaluation Pipeline...\n");
 
     const transport = deps.transport || new StdioClientTransport({
-        command: "node",
-        args: [join(__dirname, "../src/index.js")]
+        command: process.execPath,
+        args: [join(__dirname, "../src/index.js")],
+        env: buildChildEnv(deps.env ? { ...process.env, ...deps.env } : process.env),
     });
 
     const client = deps.client || new Client(
@@ -33,11 +55,10 @@ export async function runSwarmEvaluation(deps = {}) {
         }
     );
 
-    console.log("⏳ Connecting to MCP Server...");
-    await client.connect(transport);
-    console.log("✅ Connected!\n");
-
     try {
+        console.log("⏳ Connecting to MCP Server...");
+        await client.connect(transport);
+        console.log("✅ Connected!\n");
         // --- Agent 1: Designer ---
         console.log("🎨 [Agent 1: Designer] Initializing Design System...");
         
@@ -96,7 +117,7 @@ export async function runSwarmEvaluation(deps = {}) {
         const layoutData = parseToolJson(layoutResponse.content[0].text, "layoutResponse");
         if (layoutData.error) throw new Error(layoutData.error);
         console.log("   ✅ Layout Recommendation:");
-        console.log(`\n${layoutData.suggestion.split('\\n').map(l => '        ' + l).join('\\n')}`);
+        console.log(`\n${layoutData.suggestion.split('\n').map(l => '        ' + l).join('\n')}`);
 
         // --- Agent 3: Component Stylist ---
         console.log("\n💅 [Agent 3: Component Stylist] Generating Component Styles...");
@@ -112,13 +133,13 @@ export async function runSwarmEvaluation(deps = {}) {
         const styleData = parseToolJson(styleResponse.content[0].text, "styleResponse");
         if (styleData.error) throw new Error(styleData.error);
         console.log("   ✅ Generated Component Styles:");
-        console.log(`\n${styleData.css.split('\\n').map(l => '        ' + l).join('\\n')}`);
+        console.log(`\n${styleData.css.split('\n').map(l => '        ' + l).join('\n')}`);
         
         console.log("\n✨ Swarm Evaluation Complete. All MCP tools interact sequentially without error.");
 
     } catch (err) {
         console.error("\n❌ Swarm Evaluation Failed:", err);
-        if (deps.rethrowOnError !== false && (deps.client || deps.rethrowOnError === true)) {
+        if (deps.rethrowOnError !== false) {
             throw err;
         }
     } finally {
@@ -129,6 +150,9 @@ export async function runSwarmEvaluation(deps = {}) {
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
-    runSwarmEvaluation().catch(console.error);
+    runSwarmEvaluation().catch((err) => {
+        console.error(err);
+        process.exitCode = 1;
+    });
 }
 

@@ -19,7 +19,7 @@ const RULES = [
         metadata: { category: 'accessibility', paradigm: 'universal', priority: 'high' }
     },
     {
-        content: 'Interactive elements must not only have a 44x44 CSS pixel touch target, but there must be adequate spacing (at least 8px) between adjacent touch targets to prevent accidental taps.',
+        content: 'Interactive elements should target 44x44 CSS pixels per WCAG 2.1 SC 2.5.5 (Level AAA, with standard inline, essential, equivalent, and user-agent exceptions; WCAG 2.2 SC 2.5.8 Level AA minimum is 24x24 CSS pixels), and as a practical design recommendation include at least 8px of spacing between adjacent touch targets to prevent accidental taps.',
         metadata: { category: 'accessibility', paradigm: 'universal', priority: 'high' }
     },
     {

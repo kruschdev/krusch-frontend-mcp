@@ -6,7 +6,11 @@
 
 import Database from 'better-sqlite3';
 import { existsSync, mkdirSync } from 'fs';
-import { dirname, isAbsolute } from 'path';
+import { dirname, isAbsolute, resolve } from 'path';
+
+function canonicalDbPath(dbPath) {
+    return dbPath === ':memory:' ? ':memory:' : resolve(dbPath);
+}
 
 const toolkitDbUrl = new URL('../../../../lib/db.js', import.meta.url);
 
@@ -22,9 +26,22 @@ async function loadDbToolkit() {
         return await import('@krusch/toolkit/db');
     } catch {
         let fallbackDb = null;
+        let fallbackDbPath = null;
         return {
             initDb(dbPath, options = {}) {
-                if (fallbackDb && fallbackDb.open !== false) return fallbackDb;
+                const canonicalPath = canonicalDbPath(dbPath);
+                if (fallbackDb && fallbackDb.open !== false) {
+                    if (fallbackDbPath !== canonicalPath) {
+                        throw new Error(
+                            `Database already initialized at ${fallbackDbPath}; cannot reinitialize at ${canonicalPath}`
+                        );
+                    }
+                    return fallbackDb;
+                }
+                if (fallbackDb && fallbackDb.open === false) {
+                    fallbackDb = null;
+                    fallbackDbPath = null;
+                }
                 if (dbPath !== ':memory:') {
                     mkdirSync(dirname(dbPath), { recursive: true });
                 }
@@ -47,9 +64,11 @@ async function loadDbToolkit() {
                         // ignore close error on failed pragma init
                     }
                     fallbackDb = null;
+                    fallbackDbPath = null;
                     throw err;
                 }
                 fallbackDb = db;
+                fallbackDbPath = canonicalPath;
                 return fallbackDb;
             },
             closeDb() {
@@ -61,6 +80,7 @@ async function loadDbToolkit() {
                     }
                 }
                 fallbackDb = null;
+                fallbackDbPath = null;
             },
         };
     }
@@ -70,6 +90,8 @@ const { initDb: initToolkitDb, closeDb: closeToolkitDb } = await loadDbToolkit()
 
 /** @type {Database.Database|null} */
 let _db = null;
+/** @type {string|null} */
+let _dbPath = null;
 
 /**
  * Validate `dbPath` before opening a SQLite connection (SEC-01).
@@ -122,9 +144,18 @@ export const initLock = new AsyncMutex();
  */
 export function initDb(dbPath, options = {}) {
     validateDbPath(dbPath);
-    if (_db && _db.open !== false) return _db;
+    const canonicalPath = canonicalDbPath(dbPath);
+    if (_db && _db.open !== false) {
+        if (_dbPath !== canonicalPath) {
+            throw new Error(
+                `Database already initialized at ${_dbPath}; cannot reinitialize at ${canonicalPath}`
+            );
+        }
+        return _db;
+    }
     if (_db && _db.open === false) {
         _db = null;
+        _dbPath = null;
         if (typeof closeToolkitDb === 'function') {
             try {
                 closeToolkitDb();
@@ -137,12 +168,19 @@ export function initDb(dbPath, options = {}) {
     if (dbPath !== ':memory:') {
         mkdirSync(dirname(dbPath), { recursive: true });
     }
-    _db = initToolkitDb(dbPath, {
-        wal: options.wal !== false && dbPath !== ':memory:',
-        _DatabaseClass: Database,
-    });
-    if (typeof _db.pragma === 'function') {
-        _db.pragma('foreign_keys = ON');
+    try {
+        _db = initToolkitDb(dbPath, {
+            wal: options.wal !== false && dbPath !== ':memory:',
+            _DatabaseClass: Database,
+        });
+        if (typeof _db.pragma === 'function') {
+            _db.pragma('foreign_keys = ON');
+        }
+        _dbPath = canonicalPath;
+    } catch (err) {
+        _db = null;
+        _dbPath = null;
+        throw err;
     }
 
     return _db;
@@ -171,6 +209,7 @@ export function resetDbForTest() {
         }
     }
     _db = null;
+    _dbPath = null;
     if (typeof closeToolkitDb === 'function') {
         try {
             closeToolkitDb();

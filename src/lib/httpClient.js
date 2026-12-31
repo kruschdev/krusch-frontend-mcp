@@ -21,13 +21,24 @@ export class HttpError extends Error {
 export async function httpPost(url, body, signalOrOptions = {}) {
     const isSignal = signalOrOptions && typeof signalOrOptions.aborted === 'boolean';
     const externalSignal = isSignal ? signalOrOptions : signalOrOptions?.signal;
-    const timeoutMs = (!isSignal && Number.isFinite(signalOrOptions?.timeoutMs))
+    const hasExplicitTimeout = !isSignal && Number.isFinite(signalOrOptions?.timeoutMs);
+    const timeoutMs = hasExplicitTimeout
         ? signalOrOptions.timeoutMs
         : 10_000;
 
     const controller = new AbortController();
-    const timer = externalSignal ? null : setTimeout(() => controller.abort(), timeoutMs);
-    const activeSignal = externalSignal || controller.signal;
+    let timer = null;
+    let activeSignal;
+
+    if (externalSignal && hasExplicitTimeout) {
+        timer = setTimeout(() => controller.abort(), timeoutMs);
+        activeSignal = AbortSignal.any([externalSignal, controller.signal]);
+    } else if (externalSignal) {
+        activeSignal = externalSignal;
+    } else {
+        timer = setTimeout(() => controller.abort(), timeoutMs);
+        activeSignal = controller.signal;
+    }
 
     try {
         return await fetch(url, {

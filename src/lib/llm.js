@@ -24,7 +24,7 @@ import { httpPost } from './httpClient.js';
  * @returns {Promise<string>} Raw text response.
  */
 export async function chat(systemPrompt, userMessage, config) {
-    const ollamaUrl = config.apiUrl || OLLAMA_URL;
+    const ollamaUrl = String(config.apiUrl || OLLAMA_URL).trim().replace(/\/+$/, '');
     const url = `${ollamaUrl}/v1/chat/completions`;
     const timeoutMs = config.timeout || 30_000;
 

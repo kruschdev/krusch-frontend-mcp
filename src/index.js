@@ -316,29 +316,97 @@ const RAW_FRONTEND_TOOL_DEFINITIONS = [
 
 export const FRONTEND_TOOL_DEFINITIONS = RAW_FRONTEND_TOOL_DEFINITIONS.map((tool) => defineMcpTool(tool));
 
+const TOOL_DEFINITION_BY_NAME = new Map(FRONTEND_TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+
+export function validateToolArguments(toolDef, rawArgs) {
+    if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+        throw new Error(`Invalid arguments for ${toolDef.name}: expected an object`);
+    }
+
+    const args = rawArgs ?? {};
+    const schema = toolDef?.inputSchema || {};
+    const requiredFields = Array.isArray(schema.required) ? schema.required : [];
+    const properties = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+
+    for (const field of requiredFields) {
+        if (args[field] === undefined || args[field] === null) {
+            throw new Error(`Missing required argument "${field}" for ${toolDef.name}`);
+        }
+    }
+
+    for (const [key, propSchema] of Object.entries(properties)) {
+        const value = args[key];
+        if (value === undefined) continue;
+
+        if (propSchema.type === "string") {
+            if (typeof value !== "string") {
+                throw new Error(`Invalid argument "${key}" for ${toolDef.name}: expected string`);
+            }
+        } else if (propSchema.type === "number") {
+            if (typeof value !== "number" || !Number.isFinite(value)) {
+                throw new Error(`Invalid argument "${key}" for ${toolDef.name}: expected finite number`);
+            }
+        } else if (propSchema.type === "integer") {
+            if (typeof value !== "number" || !Number.isInteger(value)) {
+                throw new Error(`Invalid argument "${key}" for ${toolDef.name}: expected integer`);
+            }
+        } else if (propSchema.type === "object") {
+            if (value === null || typeof value !== "object" || Array.isArray(value)) {
+                throw new Error(`Invalid argument "${key}" for ${toolDef.name}: expected object`);
+            }
+            if (propSchema.additionalProperties?.type === "string") {
+                for (const [nestedKey, nestedVal] of Object.entries(value)) {
+                    if (typeof nestedVal !== "string") {
+                        throw new Error(
+                            `Invalid argument "${key}.${nestedKey}" for ${toolDef.name}: expected string`
+                        );
+                    }
+                }
+            }
+        }
+
+        if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(value)) {
+            throw new Error(
+                `Invalid argument "${key}" for ${toolDef.name}: expected one of [${propSchema.enum.join(", ")}]`
+            );
+        }
+    }
+
+    return args;
+}
+
 export async function dispatchFrontendTool(request) {
     const params = request?.params && typeof request.params === "object" ? request.params : {};
     const name = params.name;
-    const rawArgs = params.arguments;
-    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
 
     try {
+        const toolDef = TOOL_DEFINITION_BY_NAME.get(name);
+        if (!toolDef) {
+            throw new Error(`Unknown tool: ${name}`);
+        }
+        const args = validateToolArguments(toolDef, params.arguments);
+
         switch (name) {
             case "generate_color_palette": {
                 const palette = generateColorPalette(args.baseHex);
                 return {
-                    content: [{ type: "text", text: JSON.stringify(palette, null, 2) }]
+                    content: [{ type: "text", text: JSON.stringify(palette, null, 2) }],
+                    ...(palette?.error ? { isError: true } : {}),
                 };
             }
             case "css_to_tailwind": {
                 const result = cssToTailwind(args.cssString);
                 return {
-                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
                 };
             }
             case "ingest_figma_tokens": {
                 const result = await ingestFigmaTokens(args.tokensJsonStr);
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
+                };
             }
             case "generate_css_variables_from_figma": {
                 const result = generateCssVariables(args.tokensJsonStr);
@@ -346,19 +414,31 @@ export async function dispatchFrontendTool(request) {
             }
             case "query_design_rules": {
                 const result = await queryDesignRules(args.queryStr, args.paradigm);
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
+                };
             }
             case "analyze_layout_structure": {
                 const result = await analyzeLayoutStructure(args.htmlString);
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
+                };
             }
             case "generate_component_styles": {
                 const result = await generateComponentStyles(args.description, args.paradigm);
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
+                };
             }
             case "generate_responsive_breakpoints": {
                 const result = generateResponsiveBreakpoints(args.customBreakpoints || {});
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+                    ...(result?.error ? { isError: true } : {}),
+                };
             }
             case "frontend_get_provenance": {
                 const result = await getProvenance(args.id);
@@ -366,7 +446,7 @@ export async function dispatchFrontendTool(request) {
                 return { content: [{ type: "text", text: result.output }] };
             }
             case "frontend_traverse_graph": {
-                const result = await traverseGraph(args.id, args.direction || 'all', args.depth || 3);
+                const result = await traverseGraph(args.id, args.direction ?? 'all', args.depth ?? 3);
                 if (result.error) throw new Error(result.error);
                 return { content: [{ type: "text", text: result.output }] };
             }

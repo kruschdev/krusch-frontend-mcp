@@ -3,9 +3,9 @@
  * Infrastructure adapter wiring rag-engine searchRag into the domain searchProvider contract (ARCH-01).
  */
 import { searchRag } from '../rag-engine.js';
-import { setSearchProvider, searchProvider } from '../domain/searchProvider.js';
+import { setDefaultSearchProvider, setSearchProvider, searchProvider } from '../domain/searchProvider.js';
 
-setSearchProvider(searchRag);
+setDefaultSearchProvider(searchRag);
 
-export { searchProvider, setSearchProvider };
+export { searchProvider, setSearchProvider, setDefaultSearchProvider };
 export default searchProvider;
