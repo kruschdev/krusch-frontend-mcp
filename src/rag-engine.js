@@ -5,12 +5,160 @@ import { config, MEMORY_DB_PATH } from './config.js';
 let dbPromise = null;
 let initializedRawDb = null;
 let dbInitInFlight = false;
+let activeInitToken = null;
 let activeVecDimension = null;
 let vecDimensionMismatch = false;
 
 const MATCH_FIELD_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const VALID_TRAVERSAL_DIRECTIONS = new Set(['parents', 'children', 'all']);
 const MAX_GRAPH_DEPTH = 100;
+const MAX_PROVENANCE_ANCESTORS = 10_000;
+
+function tryGetRawDb() {
+    try {
+        return getRawDb();
+    } catch {
+        return null;
+    }
+}
+
+function assertHandleUnchanged(preAwaitRawDb) {
+    const postAwaitRawDb = tryGetRawDb();
+    if (!postAwaitRawDb || postAwaitRawDb.open === false) {
+        throw new Error('Database handle was replaced before operation completed');
+    }
+    if (preAwaitRawDb !== null && postAwaitRawDb !== preAwaitRawDb) {
+        throw new Error('Database handle was replaced before operation completed');
+    }
+    if (initializedRawDb !== null && postAwaitRawDb !== initializedRawDb) {
+        throw new Error('Database handle was replaced before operation completed');
+    }
+}
+
+/**
+ * Iteratively serialize a value to canonical JSON with plain-object keys sorted
+ * lexicographically while preserving array element order, bounded by `maxDepth`.
+ *
+ * @param {unknown} value
+ * @param {number} [maxDepth=64]
+ * @returns {string|undefined}
+ */
+export function canonicalJsonStringify(value, maxDepth = 64) {
+    const depthLimit = Number.isInteger(maxDepth) && maxDepth >= 0 ? maxDepth : 64;
+
+    const normalizeValue = (val) => {
+        if (val !== null && typeof val === 'object') {
+            if (typeof val.toJSON === 'function') {
+                return val.toJSON();
+            }
+            if (val instanceof Number || val instanceof String || val instanceof Boolean) {
+                return val.valueOf();
+            }
+        }
+        return val;
+    };
+
+    const root = normalizeValue(value);
+    if (root === undefined || typeof root === 'function' || typeof root === 'symbol') {
+        return undefined;
+    }
+    if (root === null || typeof root !== 'object') {
+        return JSON.stringify(root);
+    }
+
+    const ancestors = new Set([root]);
+    const out = [Array.isArray(root) ? '[' : '{'];
+    const stack = [{
+        type: Array.isArray(root) ? 'array' : 'object',
+        node: root,
+        keys: Array.isArray(root) ? null : Object.keys(root).sort(),
+        index: 0,
+        depth: 0,
+        emitted: 0,
+    }];
+
+    while (stack.length > 0) {
+        const frame = stack[stack.length - 1];
+        if (frame.type === 'array') {
+            if (frame.index >= frame.node.length) {
+                out.push(']');
+                ancestors.delete(frame.node);
+                stack.pop();
+                continue;
+            }
+            const idx = frame.index++;
+            if (idx > 0) out.push(',');
+            const child = normalizeValue(frame.node[idx]);
+            if (child === undefined || typeof child === 'function' || typeof child === 'symbol') {
+                out.push('null');
+            } else if (child === null || typeof child !== 'object') {
+                out.push(JSON.stringify(child));
+            } else {
+                if (ancestors.has(child)) {
+                    throw new TypeError('Converting circular structure to JSON');
+                }
+                const nextDepth = frame.depth + 1;
+                if (nextDepth > depthLimit) {
+                    throw new Error(`canonicalJsonStringify exceeded maximum depth of ${depthLimit}`);
+                }
+                ancestors.add(child);
+                const isArr = Array.isArray(child);
+                out.push(isArr ? '[' : '{');
+                stack.push({
+                    type: isArr ? 'array' : 'object',
+                    node: child,
+                    keys: isArr ? null : Object.keys(child).sort(),
+                    index: 0,
+                    depth: nextDepth,
+                    emitted: 0,
+                });
+            }
+        } else {
+            if (frame.index >= frame.keys.length) {
+                out.push('}');
+                ancestors.delete(frame.node);
+                stack.pop();
+                continue;
+            }
+            const key = frame.keys[frame.index++];
+            const child = normalizeValue(frame.node[key]);
+            if (child === undefined || typeof child === 'function' || typeof child === 'symbol') {
+                continue;
+            }
+            if (frame.emitted > 0) out.push(',');
+            frame.emitted++;
+            out.push(JSON.stringify(key), ':');
+            if (child === null || typeof child !== 'object') {
+                out.push(JSON.stringify(child));
+            } else {
+                if (ancestors.has(child)) {
+                    throw new TypeError('Converting circular structure to JSON');
+                }
+                const nextDepth = frame.depth + 1;
+                if (nextDepth > depthLimit) {
+                    throw new Error(`canonicalJsonStringify exceeded maximum depth of ${depthLimit}`);
+                }
+                ancestors.add(child);
+                const isArr = Array.isArray(child);
+                out.push(isArr ? '[' : '{');
+                stack.push({
+                    type: isArr ? 'array' : 'object',
+                    node: child,
+                    keys: isArr ? null : Object.keys(child).sort(),
+                    index: 0,
+                    depth: nextDepth,
+                    emitted: 0,
+                });
+            }
+        }
+    }
+
+    return out.join('');
+}
+
+export function hasVecDimensionMismatch() {
+    return vecDimensionMismatch;
+}
 
 function safeParseMetadata(raw) {
     if (typeof raw !== 'string' || raw.trim() === '') return {};
@@ -134,6 +282,62 @@ export function fuseRrfResults(rankedLists = [], { k = 60, limit = 5, weights = 
         }));
 }
 
+function resolveInitTimeoutMs(options) {
+    return Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : DEFAULT_DB_INIT_TIMEOUT_MS;
+}
+
+function raceWithCallerGuards(promise, timeoutMs, signal) {
+    if (signal?.aborted) {
+        return Promise.reject(new Error('Database initialization aborted via AbortSignal'));
+    }
+
+    const callerDeadline = Date.now() + timeoutMs;
+    let timer = null;
+    let onAbort = null;
+    const participants = [promise];
+
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`Database initialization timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+    });
+    participants.push(timeoutPromise);
+
+    if (signal && typeof signal.addEventListener === 'function') {
+        const abortPromise = new Promise((_, reject) => {
+            if (signal.aborted) {
+                reject(new Error('Database initialization aborted via AbortSignal'));
+                return;
+            }
+            onAbort = () => {
+                reject(new Error('Database initialization aborted via AbortSignal'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        });
+        participants.push(abortPromise);
+    }
+
+    return Promise.race(participants)
+        .then((res) => {
+            if (signal?.aborted) {
+                throw new Error('Database initialization aborted via AbortSignal');
+            }
+            if (Date.now() > callerDeadline) {
+                throw new Error(`Database initialization timed out after ${timeoutMs}ms`);
+            }
+            return res;
+        })
+        .finally(() => {
+            if (timer) clearTimeout(timer);
+            if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', onAbort);
+            }
+        });
+}
+
 /**
  * Reset the cached rag-engine initialization promise for isolated unit tests.
  */
@@ -141,6 +345,7 @@ export function resetRagEngineForTest() {
     dbPromise = null;
     initializedRawDb = null;
     dbInitInFlight = false;
+    activeInitToken = null;
     activeVecDimension = null;
     vecDimensionMismatch = false;
 }
@@ -154,41 +359,70 @@ export function resetRagEngineForTest() {
  */
 export async function getDb(options = {}) {
     const signal = options?.signal;
+    const callerTimeoutMs = resolveInitTimeoutMs(options);
     if (signal?.aborted) {
         throw new Error('Database initialization aborted via AbortSignal');
     }
-    let rawCheck = null;
-    try {
-        rawCheck = getRawDb();
-    } catch {
-        rawCheck = null;
-    }
+
+    const rawCheck = tryGetRawDb();
     if (!dbInitInFlight && (!rawCheck || rawCheck !== initializedRawDb)) {
         dbPromise = null;
         initializedRawDb = null;
+        activeInitToken = null;
         activeVecDimension = null;
         vecDimensionMismatch = false;
     }
+
     if (!dbPromise) {
-        const timeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
-            ? options.timeoutMs
-            : DEFAULT_DB_INIT_TIMEOUT_MS;
+        const timeoutMs = callerTimeoutMs;
         const deadline = Date.now() + timeoutMs;
-        let timer = null;
-        let onAbort = null;
+        const initToken = {};
+        activeInitToken = initToken;
         dbInitInFlight = true;
 
+        const resetOwnedInitState = () => {
+            if (activeInitToken === initToken) {
+                dbPromise = null;
+                initializedRawDb = null;
+                dbInitInFlight = false;
+                activeInitToken = null;
+                activeVecDimension = null;
+                vecDimensionMismatch = false;
+            }
+        };
+
+        const checkOwnedBoundary = () => {
+            if (activeInitToken !== initToken) {
+                throw new Error('Database initialization superseded or cancelled');
+            }
+            try {
+                checkInitBoundary(signal, deadline, timeoutMs);
+            } catch (err) {
+                resetOwnedInitState();
+                throw err;
+            }
+        };
+
+        const assertInitHandleIntact = (targetRawDb) => {
+            if (!targetRawDb || targetRawDb.open === false || tryGetRawDb() !== targetRawDb) {
+                resetOwnedInitState();
+                throw new Error('Database handle changed during initialization');
+            }
+        };
+
         const initTask = (async () => {
-            checkInitBoundary(signal, deadline, timeoutMs);
+            checkOwnedBoundary();
             // Allow config override for test isolation
             const dbPath = config.memoryDbPath || MEMORY_DB_PATH;
-            await initDb(dbPath);
-            checkInitBoundary(signal, deadline, timeoutMs);
-            const rawDb = getRawDb();
+            const openedRawDb = await initDb(dbPath);
+            checkOwnedBoundary();
+            const targetRawDb = openedRawDb || getRawDb();
+            assertInitHandleIntact(targetRawDb);
 
             // Load sqlite-vec extension
-            sqliteVec.load(rawDb);
-            checkInitBoundary(signal, deadline, timeoutMs);
+            sqliteVec.load(targetRawDb);
+            checkOwnedBoundary();
+            assertInitHandleIntact(targetRawDb);
 
             // Create base table for design rules and tokens
             exec(`
@@ -217,7 +451,8 @@ export async function getDb(options = {}) {
                     paradigm
                 );
             `);
-            checkInitBoundary(signal, deadline, timeoutMs);
+            checkOwnedBoundary();
+            assertInitHandleIntact(targetRawDb);
 
             const vecSchemaRow = query(
                 `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'frontend_rag_vec'`
@@ -225,13 +460,8 @@ export async function getDb(options = {}) {
             const dimMatch = typeof vecSchemaRow?.sql === 'string'
                 ? vecSchemaRow.sql.match(/float\[(\d+)\]/i)
                 : null;
-            activeVecDimension = dimMatch ? parseInt(dimMatch[1], 10) : null;
-            vecDimensionMismatch = activeVecDimension !== null && activeVecDimension !== config.embedding.dimension;
-            if (vecDimensionMismatch) {
-                console.error(
-                    `[rag-engine] Vector dimension mismatch: frontend_rag_vec has float[${activeVecDimension}] but config.embedding.dimension is ${config.embedding.dimension}. Skipping vector search and falling back to FTS5.`
-                );
-            }
+            const detectedVecDimension = dimMatch ? parseInt(dimMatch[1], 10) : null;
+            const detectedVecMismatch = detectedVecDimension !== null && detectedVecDimension !== config.embedding.dimension;
 
             // Apply migrations for existing databases (only ignore duplicate column errors)
             const alterStatements = [
@@ -241,7 +471,8 @@ export async function getDb(options = {}) {
                 'ALTER TABLE frontend_rag ADD COLUMN action_trace TEXT'
             ];
             for (const stmt of alterStatements) {
-                checkInitBoundary(signal, deadline, timeoutMs);
+                checkOwnedBoundary();
+                assertInitHandleIntact(targetRawDb);
                 try {
                     run(stmt);
                 } catch (e) {
@@ -260,7 +491,8 @@ export async function getDb(options = {}) {
                   AND r.id NOT IN (SELECT rowid FROM frontend_rag_fts)
             `);
             for (const row of missingFts) {
-                checkInitBoundary(signal, deadline, timeoutMs);
+                checkOwnedBoundary();
+                assertInitHandleIntact(targetRawDb);
                 const meta = safeParseMetadata(row.metadata);
                 run(
                     `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
@@ -268,76 +500,53 @@ export async function getDb(options = {}) {
                 );
             }
 
-            initializedRawDb = rawDb;
+            // Final deadline and handle checks immediately before publishing initialized state
+            checkOwnedBoundary();
+            assertInitHandleIntact(targetRawDb);
+
+            activeVecDimension = detectedVecDimension;
+            vecDimensionMismatch = detectedVecMismatch;
+            if (vecDimensionMismatch) {
+                console.error(
+                    `[rag-engine] Vector dimension mismatch: frontend_rag_vec has float[${activeVecDimension}] but config.embedding.dimension is ${config.embedding.dimension}. Skipping vector search and falling back to FTS5.`
+                );
+            }
+
+            initializedRawDb = targetRawDb;
             return true;
         })();
 
         // Avoid unhandled rejection if initTask fails after timeout/abort wins the race
         initTask.catch(() => {});
 
-        const timeoutPromise = new Promise((_, reject) => {
-            timer = setTimeout(() => {
-                reject(new Error(`Database initialization timed out after ${timeoutMs}ms`));
-            }, timeoutMs);
-            if (typeof timer.unref === 'function') timer.unref();
-        });
-
-        const raceParticipants = [initTask, timeoutPromise];
-        if (signal && typeof signal.addEventListener === 'function') {
-            const abortPromise = new Promise((_, reject) => {
-                if (signal.aborted) {
-                    reject(new Error('Database initialization aborted via AbortSignal'));
-                    return;
-                }
-                onAbort = () => {
-                    reject(new Error('Database initialization aborted via AbortSignal'));
-                };
-                signal.addEventListener('abort', onAbort, { once: true });
-            });
-            raceParticipants.push(abortPromise);
-        }
-
-        dbPromise = Promise.race(raceParticipants)
+        const managedPromise = raceWithCallerGuards(initTask, timeoutMs, signal)
             .then(
                 (res) => res,
                 (err) => {
-                    dbPromise = null;
-                    initializedRawDb = null;
-                    activeVecDimension = null;
-                    vecDimensionMismatch = false;
+                    resetOwnedInitState();
                     throw err;
                 }
             )
             .finally(() => {
-                dbInitInFlight = false;
-                if (timer) clearTimeout(timer);
-                if (signal && onAbort && typeof signal.removeEventListener === 'function') {
-                    signal.removeEventListener('abort', onAbort);
+                if (activeInitToken === initToken) {
+                    dbInitInFlight = false;
                 }
             });
-    } else if (signal && typeof signal.addEventListener === 'function') {
-        let onWaitAbort = null;
-        const waitAbortPromise = new Promise((_, reject) => {
-            if (signal.aborted) {
-                reject(new Error('Database initialization aborted via AbortSignal'));
-                return;
-            }
-            onWaitAbort = () => reject(new Error('Database initialization aborted via AbortSignal'));
-            signal.addEventListener('abort', onWaitAbort, { once: true });
-        });
-        return Promise.race([dbPromise, waitAbortPromise]).finally(() => {
-            if (onWaitAbort && typeof signal.removeEventListener === 'function') {
-                signal.removeEventListener('abort', onWaitAbort);
-            }
-        });
+
+        dbPromise = managedPromise;
+        return managedPromise;
     }
-    return dbPromise;
+
+    return raceWithCallerGuards(dbPromise, callerTimeoutMs, signal);
 }
 
 export async function addRagItem(type, content, metadata, embeddingVector = null, parentId = null, actionTrace = null) {
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
+    assertHandleUnchanged(preAwaitRawDb);
 
     const safeMeta = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
+    const canonicalMetaStr = canonicalJsonStringify(safeMeta);
     const hasNonZeroVector = validateStorageVector(embeddingVector);
 
     const writeTx = getRawDb().transaction(() => {
@@ -355,7 +564,7 @@ export async function addRagItem(type, content, metadata, embeddingVector = null
         // Insert into base table
         const { lastInsertRowid } = run(
             `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-            [type, content, JSON.stringify(safeMeta), parentId, versionId, actionTrace ? JSON.stringify(actionTrace) : null]
+            [type, content, canonicalMetaStr, parentId, versionId, actionTrace ? JSON.stringify(actionTrace) : null]
         );
 
         // Index in FTS5 for zero-network BM25 & Hybrid RRF
@@ -364,7 +573,7 @@ export async function addRagItem(type, content, metadata, embeddingVector = null
             [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
         );
 
-        if (hasNonZeroVector) {
+        if (hasNonZeroVector && !vecDimensionMismatch) {
             // Insert into vector table using Float32Array buffer for sqlite-vec
             const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
             run(
@@ -388,22 +597,24 @@ export async function addRagItem(type, content, metadata, embeddingVector = null
  * @param {number[]|null} [embeddingVector=null]
  * @param {string} [matchField='name']
  * @param {object|null} [actionTrace=null]
- * @returns {Promise<{ id: number, action: 'inserted'|'updated'|'unchanged' }>}
+ * @returns {Promise<{ id: number, action: 'inserted'|'updated'|'unchanged', vectorBackfilled?: boolean }>}
  */
 export async function upsertRagItem(type, content, metadata, embeddingVector = null, matchField = 'name', actionTrace = null) {
     if (typeof matchField !== 'string' || !MATCH_FIELD_PATTERN.test(matchField)) {
         throw new Error(`Invalid matchField: ${String(matchField)}`);
     }
 
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
+    assertHandleUnchanged(preAwaitRawDb);
 
     const safeMeta = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
-    const serializedMeta = JSON.stringify(safeMeta);
+    const canonicalMetaStr = canonicalJsonStringify(safeMeta);
     const hasNonZeroVector = validateStorageVector(embeddingVector);
     const matchValue = safeMeta[matchField];
 
     const upsertTx = getRawDb().transaction(() => {
-        const existing = (typeof matchValue === 'string' || typeof matchValue === 'number')
+        const matches = (typeof matchValue === 'string' || typeof matchValue === 'number')
             ? query(
                 `SELECT id, content, metadata, version_id
                  FROM frontend_rag
@@ -411,24 +622,62 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
                    AND status = 'active'
                    AND json_valid(metadata)
                    AND json_extract(metadata, '$.' || ?) = ?
-                 ORDER BY id DESC
-                 LIMIT 1`,
+                 ORDER BY id DESC`,
                 [type, matchField, matchValue]
-            )[0]
-            : null;
+            )
+            : [];
 
-        if (existing) {
-            if (existing.content === content && existing.metadata === serializedMeta) {
-                return { id: existing.id, action: 'unchanged' };
+        if (matches.length > 0) {
+            const newest = matches[0];
+            const olderDuplicates = matches.slice(1);
+            const newestMatches =
+                newest.content === content &&
+                canonicalJsonStringify(safeParseMetadata(newest.metadata)) === canonicalMetaStr;
+
+            if (newestMatches) {
+                if (olderDuplicates.length > 0) {
+                    for (const dup of olderDuplicates) {
+                        run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [dup.id]);
+                        run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [dup.id]);
+                        run(`DELETE FROM frontend_rag_vec WHERE id = ?`, [BigInt(dup.id)]);
+                    }
+                }
+
+                let vectorBackfilled = false;
+                if (hasNonZeroVector && !vecDimensionMismatch) {
+                    const existingVec = query(
+                        `SELECT 1 FROM frontend_rag_vec WHERE id = ?`,
+                        [BigInt(newest.id)]
+                    );
+                    if (existingVec.length === 0) {
+                        const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
+                        run(
+                            `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
+                            [BigInt(newest.id), buf]
+                        );
+                        vectorBackfilled = true;
+                    }
+                }
+
+                if (olderDuplicates.length > 0) {
+                    return vectorBackfilled
+                        ? { id: newest.id, action: 'updated', vectorBackfilled: true }
+                        : { id: newest.id, action: 'updated' };
+                }
+                return vectorBackfilled
+                    ? { id: newest.id, action: 'unchanged', vectorBackfilled: true }
+                    : { id: newest.id, action: 'unchanged' };
             }
 
-            run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [existing.id]);
-            run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [existing.id]);
-            run(`DELETE FROM frontend_rag_vec WHERE id = ?`, [BigInt(existing.id)]);
+            for (const match of matches) {
+                run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [match.id]);
+                run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [match.id]);
+                run(`DELETE FROM frontend_rag_vec WHERE id = ?`, [BigInt(match.id)]);
+            }
 
             const { lastInsertRowid } = run(
                 `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-                [type, content, serializedMeta, existing.id, existing.version_id + 1, actionTrace ? JSON.stringify(actionTrace) : null]
+                [type, content, canonicalMetaStr, newest.id, newest.version_id + 1, actionTrace ? JSON.stringify(actionTrace) : null]
             );
 
             run(
@@ -436,7 +685,7 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
                 [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
             );
 
-            if (hasNonZeroVector) {
+            if (hasNonZeroVector && !vecDimensionMismatch) {
                 const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
                 run(
                     `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
@@ -449,7 +698,7 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
 
         const { lastInsertRowid } = run(
             `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES (?, ?, ?, NULL, 1, 'active', ?)`,
-            [type, content, serializedMeta, actionTrace ? JSON.stringify(actionTrace) : null]
+            [type, content, canonicalMetaStr, actionTrace ? JSON.stringify(actionTrace) : null]
         );
 
         run(
@@ -457,7 +706,7 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
             [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
         );
 
-        if (hasNonZeroVector) {
+        if (hasNonZeroVector && !vecDimensionMismatch) {
             const buf = Buffer.from(new Float32Array(embeddingVector).buffer);
             run(
                 `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
@@ -535,12 +784,16 @@ function searchRagFtsSync(queryText, limit = 5, paradigm = null, itemType = null
  * @returns {Promise<Array<object>>}
  */
 export async function searchRagFts(queryText, limit = 5, paradigm = null, itemType = null) {
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
+    assertHandleUnchanged(preAwaitRawDb);
     return searchRagFtsSync(queryText, limit, paradigm, itemType);
 }
 
 export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, paradigm = null, queryText = null, itemType = null) {
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
+    assertHandleUnchanged(preAwaitRawDb);
 
     const hasValidVector =
         !vecDimensionMismatch &&
@@ -628,13 +881,15 @@ export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, par
 }
 
 export async function getProvenance(id) {
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
-    
+    assertHandleUnchanged(preAwaitRawDb);
+
     const rows = query(`
         WITH RECURSIVE lineage AS (
             SELECT id, type, content, parent_id, version_id, status, action_trace, created_at,
                    0 as distance,
-                   ',' || id || ',' as path
+                   ',' || CAST(id AS INTEGER) || ',' as path
             FROM frontend_rag
             WHERE id = ?
             
@@ -642,11 +897,11 @@ export async function getProvenance(id) {
             
             SELECT p.id, p.type, p.content, p.parent_id, p.version_id, p.status, p.action_trace, p.created_at,
                    l.distance + 1,
-                   l.path || p.id || ','
+                   l.path || CAST(p.id AS INTEGER) || ','
             FROM frontend_rag p
             INNER JOIN lineage l ON l.parent_id = p.id
-            WHERE l.distance < ${MAX_GRAPH_DEPTH}
-              AND instr(l.path, ',' || p.id || ',') = 0
+            WHERE l.distance < ${MAX_PROVENANCE_ANCESTORS + 1}
+              AND instr(l.path, ',' || CAST(p.id AS INTEGER) || ',') = 0
         )
         SELECT id, type, content, parent_id, version_id, status, action_trace, created_at, distance
         FROM lineage
@@ -655,8 +910,11 @@ export async function getProvenance(id) {
 
     if (rows.length === 0) return { error: `ID ${id} not found.` };
 
+    const truncated = rows.length > MAX_PROVENANCE_ANCESTORS + 1;
+    const visibleRows = truncated ? rows.slice(0, MAX_PROVENANCE_ANCESTORS + 1) : rows;
+
     let output = `=== 📜 Provenance Trace for ID: ${id} ===\n\n`;
-    for (const r of rows) {
+    for (const r of visibleRows) {
         output += `[Ver ${r.version_id}] ID: ${r.id} | Status: ${r.status} | Created: ${r.created_at}\n`;
         if (r.action_trace) {
             output += `Action Trace: ${r.action_trace}\n`;
@@ -665,6 +923,9 @@ export async function getProvenance(id) {
         if (r.parent_id) {
             output += `  ↑ Derived from parent ID: ${r.parent_id}\n\n`;
         }
+    }
+    if (truncated) {
+        output += `[Note: Provenance trace truncated at ${MAX_PROVENANCE_ANCESTORS} ancestors]\n`;
     }
     return { output: output.trim() };
 }
@@ -677,8 +938,10 @@ export async function traverseGraph(id, direction = 'all', depth = 3) {
         return { error: `Invalid depth "${depth}". Expected an integer between 0 and ${MAX_GRAPH_DEPTH}.` };
     }
 
+    const preAwaitRawDb = tryGetRawDb();
     await getDb();
-    
+    assertHandleUnchanged(preAwaitRawDb);
+
     const baseRows = query(`SELECT id, type, version_id, status FROM frontend_rag WHERE id = ?`, [id]);
     if (baseRows.length === 0) return { error: `ID ${id} not found.` };
     const base = baseRows[0];
@@ -692,24 +955,24 @@ export async function traverseGraph(id, direction = 'all', depth = 3) {
             : query(`
                 WITH RECURSIVE parents AS (
                     SELECT id, parent_id, version_id, status, type, 1 as level,
-                           ',' || id || ',' as path
+                           ',' || CAST(id AS INTEGER) || ',' as path
                     FROM frontend_rag
                     WHERE id = ?
 
                     UNION ALL
 
                     SELECT p.id, p.parent_id, p.version_id, p.status, p.type, l.level + 1,
-                           l.path || p.id || ','
+                           l.path || CAST(p.id AS INTEGER) || ','
                     FROM frontend_rag p
                     INNER JOIN parents l ON l.parent_id = p.id
                     WHERE l.level < ?
-                      AND instr(l.path, ',' || p.id || ',') = 0
+                      AND instr(l.path, ',' || CAST(p.id AS INTEGER) || ',') = 0
                 )
                 SELECT id, parent_id, version_id, status, type, level
                 FROM parents
                 WHERE level > 1
                 ORDER BY level ASC;
-            `, [id, depth + 1]);
+            `, [base.id, depth + 1]);
 
         output += `--- ⬆️ Parents (Depth ${depth}) ---\n`;
         if (parents.length === 0) output += `No parents found.\n`;
@@ -726,7 +989,7 @@ export async function traverseGraph(id, direction = 'all', depth = 3) {
             : query(`
                 WITH RECURSIVE children AS (
                     SELECT id, parent_id, version_id, status, type, 1 as level,
-                           ',' || ? || ',' || id || ',' as path
+                           ',' || CAST(? AS INTEGER) || ',' || CAST(id AS INTEGER) || ',' as path
                     FROM frontend_rag
                     WHERE parent_id = ?
                       AND id != ?
@@ -734,16 +997,16 @@ export async function traverseGraph(id, direction = 'all', depth = 3) {
                     UNION ALL
 
                     SELECT c.id, c.parent_id, c.version_id, c.status, c.type, l.level + 1,
-                           l.path || c.id || ','
+                           l.path || CAST(c.id AS INTEGER) || ','
                     FROM frontend_rag c
                     INNER JOIN children l ON c.parent_id = l.id
                     WHERE l.level < ?
-                      AND instr(l.path, ',' || c.id || ',') = 0
+                      AND instr(l.path, ',' || CAST(c.id AS INTEGER) || ',') = 0
                 )
                 SELECT id, parent_id, version_id, status, type, level
                 FROM children
                 ORDER BY level ASC;
-            `, [id, id, id, depth]);
+            `, [base.id, base.id, base.id, depth]);
 
         output += `--- ⬇️ Children (Depth ${depth}) ---\n`;
         if (children.length === 0) output += `No children found.\n`;

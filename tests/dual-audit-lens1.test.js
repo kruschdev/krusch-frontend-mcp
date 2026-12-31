@@ -18,6 +18,7 @@ import {
 import {
     getDb,
     resetRagEngineForTest,
+    canonicalJsonStringify,
     addRagItem,
     upsertRagItem,
     searchRag,
@@ -43,6 +44,7 @@ import {
 } from '../src/index.js';
 import { runSwarmEvaluation, buildChildEnv } from '../scripts/evaluate-swarm.js';
 import { seedRules } from '../scripts/seed-utils.js';
+import { RULES as UNIVERSAL_A11Y_RULES } from '../scripts/ingest-universal-a11y.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -803,3 +805,379 @@ test('WCAG seed scripts use accurate large text (18pt/14pt bold) and touch targe
     assert.match(a11ySrc, /WCAG 2\.2 SC 2\.5\.8 Level AA/);
     assert.match(a11ySrc, /design recommendation/);
 });
+
+// ── 8. R02 Lens 1 Regression Tests (Astra #1-#10) ────────────────────────────
+
+test('R02 #1: rag-engine rejects pending async operations when raw DB handle is replaced mid-flight', withIsolatedMemoryDb(async () => {
+    await getDb();
+    const seedId = await addRagItem('design_rule', 'Initial rule on DB1', { category: 'layout', paradigm: 'universal' });
+
+    // Start operations bound to DB1, then replace DB1 with DB2 before awaiting
+    const pAdd = addRagItem('design_rule', 'Should not land on DB2', { category: 'layout' });
+    const pUpsert = upsertRagItem('figma_token', 'Token on DB1', { name: 'tok-1', category: 'color' }, null, 'name');
+    const pSearch = searchRag(null, 5, 0.5, null, 'Initial rule');
+    const pFts = searchRagFts('Initial rule', 5);
+    const pProv = getProvenance(seedId);
+    const pGraph = traverseGraph(seedId, 'all', 2);
+
+    // Replace raw handle while the promises are suspended at `await getDb()`
+    resetDbForTest();
+    initDb(':memory:');
+
+    for (const p of [pAdd, pUpsert, pSearch, pFts, pProv, pGraph]) {
+        await assert.rejects(
+            () => p,
+            /Database handle was replaced before operation completed/
+        );
+    }
+
+    // DB2 should initialize cleanly with zero leaked writes from DB1
+    await getDb();
+    assert.equal(query('SELECT * FROM frontend_rag').length, 0);
+
+    // Also verify handle replacement during getDb() initialization itself is rejected
+    resetRagEngineForTest();
+    resetDbForTest();
+    const initPromise = getDb();
+    resetDbForTest();
+    initDb(':memory:');
+    await assert.rejects(
+        () => initPromise,
+        /Database handle changed during initialization/
+    );
+
+    // Subsequent getDb() recovers cleanly on the replacement handle
+    const ok = await getDb();
+    assert.equal(ok, true);
+}));
+
+test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline check', withIsolatedMemoryDb(async () => {
+    const origDateNow = Date.now;
+    try {
+        // Part A: Owner final deadline check before publishing initializedRawDb
+        let fakeNow = 10_000;
+        let nowCalls = 0;
+        Date.now = () => {
+            nowCalls++;
+            // Advance past owner's 50ms deadline after initial checks
+            if (nowCalls >= 4) {
+                fakeNow = 10_200;
+            }
+            return fakeNow;
+        };
+
+        await assert.rejects(
+            () => getDb({ timeoutMs: 50 }),
+            /Database initialization timed out after 50ms/
+        );
+
+        // Restore real clock and verify state was not poisoned
+        Date.now = origDateNow;
+        resetDbForTest();
+        const recovered = await getDb();
+        assert.equal(recovered, true);
+
+        // Part B: Secondary waiter with tighter timeoutMs rejects independently without poisoning owner
+        resetRagEngineForTest();
+        resetDbForTest();
+        let clock = 20_000;
+        Date.now = () => clock;
+
+        const ownerPromise = getDb({ timeoutMs: 5000 });
+        const tightWaiterPromise = getDb({ timeoutMs: 5 });
+
+        // Advance clock past tightWaiter's 5ms budget but well within owner's 5000ms budget
+        clock = 20_025;
+
+        await assert.rejects(
+            () => tightWaiterPromise,
+            /Database initialization timed out after 5ms/
+        );
+        const ownerResult = await ownerPromise;
+        assert.equal(ownerResult, true);
+    } finally {
+        Date.now = origDateNow;
+    }
+}));
+
+test('R02 #3/#10: canonicalJsonStringify sorts keys iteratively, enforces depth/cycle guards, and stabilizes upsertRagItem equality', withIsolatedMemoryDb(async () => {
+    const objA = {
+        z: 1,
+        nested: { b: [2, { d: 4, c: 3 }], a: true },
+        ignored: undefined,
+        arrWithUndef: [1, undefined, 2],
+    };
+    const objB = {
+        arrWithUndef: [1, undefined, 2],
+        nested: { a: true, b: [2, { c: 3, d: 4 }] },
+        z: 1,
+    };
+    assert.equal(canonicalJsonStringify(objA), canonicalJsonStringify(objB));
+    assert.equal(
+        canonicalJsonStringify(objA),
+        '{"arrWithUndef":[1,null,2],"nested":{"a":true,"b":[2,{"c":3,"d":4}]},"z":1}'
+    );
+    // Array order must be preserved
+    assert.notEqual(canonicalJsonStringify([1, 2]), canonicalJsonStringify([2, 1]));
+
+    // Shared non-circular DAG reference succeeds
+    const shared = { b: 2, a: 1 };
+    assert.equal(canonicalJsonStringify({ y: shared, x: shared }), '{"x":{"a":1,"b":2},"y":{"a":1,"b":2}}');
+
+    // Circular structure throws TypeError
+    const cyclic = { name: 'loop' };
+    cyclic.self = cyclic;
+    assert.throws(() => canonicalJsonStringify(cyclic), TypeError);
+
+    // Depth bound throws cleanly
+    assert.throws(() => canonicalJsonStringify({ a: { b: { c: 1 } } }, 1), /exceeded maximum depth/);
+
+    // upsertRagItem treats reordered nested composite metadata keys as unchanged
+    const vec = makeUnitVector(config.embedding.dimension, 1, 1.0);
+    const first = await upsertRagItem(
+        'figma_token',
+        'Shadow token lg',
+        { name: 'shadow-lg', category: 'elevation', composite: { spread: 0, blur: 16, offsets: [{ y: 4, x: 0 }] } },
+        vec,
+        'name'
+    );
+    assert.equal(first.action, 'inserted');
+
+    const second = await upsertRagItem(
+        'figma_token',
+        'Shadow token lg',
+        { composite: { offsets: [{ x: 0, y: 4 }], blur: 16, spread: 0 }, category: 'elevation', name: 'shadow-lg' },
+        vec,
+        'name'
+    );
+    assert.equal(second.action, 'unchanged');
+    assert.equal(second.id, first.id);
+    assert.equal(query(`SELECT * FROM frontend_rag WHERE type = 'figma_token'`).length, 1);
+}));
+
+test('R02 #4/#5: upsertRagItem reconciles legacy active duplicates and backfills missing vectors on retry', withIsolatedMemoryDb(async () => {
+    await getDb();
+    const vec1 = makeUnitVector(config.embedding.dimension, 2, 1.0);
+    const vec2 = makeUnitVector(config.embedding.dimension, 3, 1.0);
+
+    // Part A: Single token inserted without vector (e.g. embed outage) gets vector backfilled on retry
+    const tokenRes = await upsertRagItem(
+        'figma_token',
+        'Token brand-accent: #0ea5e9',
+        { name: 'brand-accent', value: '#0ea5e9', category: 'color' },
+        null,
+        'name'
+    );
+    assert.equal(tokenRes.action, 'inserted');
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(tokenRes.id)]).length, 0);
+
+    const retryBackfill = await upsertRagItem(
+        'figma_token',
+        'Token brand-accent: #0ea5e9',
+        { value: '#0ea5e9', name: 'brand-accent', category: 'color' },
+        vec1,
+        'name'
+    );
+    assert.equal(retryBackfill.action, 'unchanged');
+    assert.equal(retryBackfill.vectorBackfilled, true);
+    assert.equal(retryBackfill.id, tokenRes.id);
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(tokenRes.id)]).length, 1);
+
+    // Part B: Legacy active duplicates where newest matches incoming content/meta
+    const dupOldId = await addRagItem(
+        'figma_token',
+        'Token surface-bg: #ffffff',
+        { name: 'surface-bg', value: '#ffffff', category: 'color' },
+        vec1
+    );
+    const dupNewId = await addRagItem(
+        'figma_token',
+        'Token surface-bg: #ffffff',
+        { name: 'surface-bg', value: '#ffffff', category: 'color' },
+        null
+    );
+    assert.equal(
+        query(`SELECT id FROM frontend_rag WHERE type = 'figma_token' AND status = 'active' AND json_extract(metadata, '$.name') = 'surface-bg'`).length,
+        2
+    );
+
+    const reconciled = await upsertRagItem(
+        'figma_token',
+        'Token surface-bg: #ffffff',
+        { category: 'color', value: '#ffffff', name: 'surface-bg' },
+        vec2,
+        'name'
+    );
+    assert.equal(reconciled.action, 'updated');
+    assert.equal(reconciled.id, dupNewId);
+    assert.equal(reconciled.vectorBackfilled, true);
+
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [dupOldId])[0].status, 'deprecated');
+    assert.equal(query('SELECT rowid FROM frontend_rag_fts WHERE rowid = ?', [dupOldId]).length, 0);
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(dupOldId)]).length, 0);
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [dupNewId])[0].status, 'active');
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(dupNewId)]).length, 1);
+
+    // Part C: Legacy active duplicates where newest differs -> deprecates ALL matches and inserts v+1
+    const diffDup1 = await addRagItem('figma_token', 'Token radius-md: 6px', { name: 'radius-md', value: '6px' }, vec1);
+    const diffDup2 = await addRagItem('figma_token', 'Token radius-md: 8px', { name: 'radius-md', value: '8px' }, vec1);
+
+    const updatedAll = await upsertRagItem(
+        'figma_token',
+        'Token radius-md: 12px',
+        { name: 'radius-md', value: '12px' },
+        vec2,
+        'name'
+    );
+    assert.equal(updatedAll.action, 'updated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [diffDup1])[0].status, 'deprecated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [diffDup2])[0].status, 'deprecated');
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id IN (?, ?)', [BigInt(diffDup1), BigInt(diffDup2)]).length, 0);
+    assert.equal(query('SELECT rowid FROM frontend_rag_fts WHERE rowid IN (?, ?)', [diffDup1, diffDup2]).length, 0);
+    const activeRadius = query('SELECT parent_id, version_id, status FROM frontend_rag WHERE id = ?', [updatedAll.id])[0];
+    assert.equal(activeRadius.status, 'active');
+    assert.equal(activeRadius.parent_id, diffDup2);
+    assert.equal(activeRadius.version_id, 2);
+}));
+
+test('R02 #8: traverseGraph child traversal guards 2-node cycle (1 -> 2 -> 1) without float affinity mismatch', withIsolatedMemoryDb(async () => {
+    const id1 = await addRagItem('design_rule', 'Cycle node 1', { category: 'layout' });
+    const id2 = await addRagItem('design_rule', 'Cycle node 2', { category: 'layout' }, null, id1);
+    run('UPDATE frontend_rag SET parent_id = ? WHERE id = ?', [id2, id1]);
+
+    const res = await traverseGraph(id1, 'children', 5);
+    assert.ok(!res.error);
+    const childrenSection = res.output.split('--- ⬇️ Children')[1] || '';
+    assert.match(childrenSection, new RegExp(`ID: ${id2} \\(`));
+    assert.doesNotMatch(
+        childrenSection,
+        new RegExp(`ID: ${id1} \\(`),
+        `Root node ID ${id1} must not reappear as its own descendant in a 1 -> 2 -> 1 cycle`
+    );
+}));
+
+test('R02 #9: getProvenance returns complete 102-version acyclic history without silent 100-node truncation', withIsolatedMemoryDb(async () => {
+    await getDb();
+    let prevId = null;
+    const tx = getRawDb().transaction(() => {
+        for (let v = 1; v <= 102; v++) {
+            const { lastInsertRowid } = run(
+                `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status) VALUES ('design_rule', ?, '{}', ?, ?, ?)`,
+                [`Acyclic rule version ${v}`, prevId, v, v === 102 ? 'active' : 'deprecated']
+            );
+            prevId = lastInsertRowid;
+        }
+    });
+    tx();
+
+    const prov = await getProvenance(prevId);
+    assert.ok(!prov.error);
+    assert.match(prov.output, /\[Ver 102\]/);
+    assert.match(prov.output, /\[Ver 2\]/);
+    assert.match(prov.output, /\[Ver 1\]/);
+    assert.doesNotMatch(prov.output, /Provenance trace truncated/);
+}));
+
+test('R02 #4/#5/#6/#7: seed-utils zero-vector reseed guard, rule vector backfill, paradigm-scoped dedupe, and universal a11y supersession', withIsolatedMemoryDb(async () => {
+    const vecA = makeUnitVector(config.embedding.dimension, 1, 0.8);
+    const vecB = makeUnitVector(config.embedding.dimension, 2, 0.8);
+    const zeroVec = Array(config.embedding.dimension).fill(0);
+
+    // 1. Zero-vector destructive reseed guard preserves existing rows and vectors
+    const seededInitial = await seedRules(
+        [
+            { content: 'Keep strong focus rings', metadata: { category: 'accessibility', paradigm: 'universal' } },
+            { content: 'Use consistent 8px grid', metadata: { category: 'spacing', paradigm: 'universal' } },
+        ],
+        'initial',
+        false,
+        { embedFn: async () => vecA }
+    );
+    assert.equal(seededInitial, 2);
+    assert.equal(query('SELECT id FROM frontend_rag_vec').length, 2);
+
+    await assert.rejects(
+        () => seedRules(
+            [{ content: 'Replacement lexical rule', metadata: { category: 'spacing', paradigm: 'universal' } }],
+            'destructive-zero',
+            true,
+            { embedFn: async () => zeroVec }
+        ),
+        /Aborting destructive reseed: embedding service returned a zero vector/
+    );
+    // Existing rules and vectors must be completely preserved
+    assert.equal(query(`SELECT * FROM frontend_rag WHERE type = 'design_rule' AND status = 'active'`).length, 2);
+    assert.equal(query('SELECT id FROM frontend_rag_vec').length, 2);
+
+    // Explicit allowLexicalOnly: true allows lexical-only replacement
+    const lexicalReplaced = await seedRules(
+        [{ content: 'Replacement lexical rule', metadata: { category: 'spacing', paradigm: 'universal' } }],
+        'destructive-lexical-ok',
+        true,
+        { embedFn: async () => zeroVec, allowLexicalOnly: true }
+    );
+    assert.equal(lexicalReplaced, 1);
+    assert.equal(query('SELECT id FROM frontend_rag_vec').length, 0);
+
+    // 2. Retry vector backfill for an existing rule seeded without a vector
+    const ruleRow = query(`SELECT id FROM frontend_rag WHERE content = 'Replacement lexical rule' AND status = 'active'`)[0];
+    assert.ok(ruleRow);
+    const backfillCount = await seedRules(
+        [{ content: 'Replacement lexical rule', metadata: { category: 'spacing', paradigm: 'universal' } }],
+        'backfill-rule',
+        false,
+        { embedFn: async () => vecB }
+    );
+    assert.equal(backfillCount, 0, 'Vector backfill must not insert a duplicate rule');
+    assert.equal(query(`SELECT id FROM frontend_rag WHERE content = 'Replacement lexical rule' AND status = 'active'`).length, 1);
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(ruleRow.id)]).length, 1);
+
+    // 3. Paradigm-scoped supplemental dedupe keeps identical text separate across paradigms
+    const sharedText = 'Prefer high contrast muted neutral borders over heavy shadows';
+    const paradigmInserted = await seedRules(
+        [
+            { content: sharedText, metadata: { category: 'visual', paradigm: 'vercel' } },
+            { content: sharedText, metadata: { category: 'visual', paradigm: 'refactoring-ui' } },
+            { content: `  ${sharedText}  `, metadata: { category: 'visual', paradigm: 'VERCEL' } },
+        ],
+        'paradigm-dedupe',
+        false,
+        { embedFn: async () => vecA }
+    );
+    assert.equal(paradigmInserted, 2);
+    const paradigmRows = query(`SELECT metadata FROM frontend_rag WHERE content = ? AND status = 'active'`, [sharedText]);
+    assert.equal(paradigmRows.length, 2);
+    const paradigms = paradigmRows.map((r) => JSON.parse(r.metadata).paradigm).sort();
+    assert.deepEqual(paradigms, ['refactoring-ui', 'vercel']);
+
+    // 4. Legacy universal a11y touch-target wording is superseded cleanly by ingest-universal-a11y.js RULES
+    const legacyWording = 'Interactive elements must not only have a 44x44 CSS pixel touch target, but there must be adequate spacing (at least 8px) between adjacent touch targets to prevent accidental taps.';
+    const legacyId = await addRagItem(
+        'design_rule',
+        legacyWording,
+        { category: 'accessibility', paradigm: 'universal', priority: 'high' },
+        vecA
+    );
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(legacyId)]).length, 1);
+
+    const a11yInserted = await seedRules(
+        UNIVERSAL_A11Y_RULES,
+        'Universal Accessibility',
+        false,
+        { embedFn: async () => vecB }
+    );
+    assert.equal(a11yInserted, UNIVERSAL_A11Y_RULES.length);
+
+    const legacyAfter = query('SELECT status FROM frontend_rag WHERE id = ?', [legacyId])[0];
+    assert.equal(legacyAfter.status, 'deprecated');
+    assert.equal(query('SELECT rowid FROM frontend_rag_fts WHERE rowid = ?', [legacyId]).length, 0);
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(legacyId)]).length, 0);
+
+    const activeTouchRule = query(
+        `SELECT id, parent_id, version_id, status FROM frontend_rag WHERE type = 'design_rule' AND status = 'active' AND content LIKE '%WCAG 2.1 SC 2.5.5%'`
+    )[0];
+    assert.ok(activeTouchRule, 'Corrected touch-target rule must be active');
+    assert.equal(activeTouchRule.parent_id, legacyId);
+    assert.equal(activeTouchRule.version_id, 2);
+    assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(activeTouchRule.id)]).length, 1);
+}));

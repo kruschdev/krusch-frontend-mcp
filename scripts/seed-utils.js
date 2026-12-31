@@ -4,7 +4,7 @@
  * Centralizes pre-computation of embeddings and executes truncation + inserts
  * inside a single atomic SQLite transaction with idempotent deduplication.
  */
-import { getDb } from '../src/rag-engine.js';
+import { getDb, canonicalJsonStringify, hasVecDimensionMismatch } from '../src/rag-engine.js';
 import { getEmbedding, isZeroVector } from '../src/tools/embed.js';
 import { getDb as getRawDb, query, run } from '../src/lib/db.js';
 import { config } from '../src/config.js';
@@ -13,15 +13,34 @@ function normalizeRuleContent(text) {
     return String(text ?? '').trim().replace(/\s+/g, ' ');
 }
 
+function safeParseMetadata(raw) {
+    if (typeof raw !== 'string' || raw.trim() === '') return {};
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function normalizeParadigm(meta) {
+    const trimmed = String(meta?.paradigm || 'universal').trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : 'universal';
+}
+
+function makeRuleKey(normParadigm, normContent) {
+    return `${normParadigm}::${normContent}`;
+}
+
 /**
  * Seed an array of design rules into the RAG store atomically.
  * Precomputes all embeddings before touching SQLite, then runs optional truncation
  * and all inserts inside one SQLite transaction.
  *
- * @param {Array<{content: string, metadata?: object}>} rules - Rules to ingest.
+ * @param {Array<{content: string, metadata?: object, replaces?: string[]}>} rules - Rules to ingest.
  * @param {string} label - Human-readable label for progress logging.
  * @param {boolean} [truncateFirst=false] - If true, clear all existing design rules inside the atomic transaction.
- * @param {{ embedFn?: (text: string) => Promise<number[]> }} [options={}]
+ * @param {{ embedFn?: (text: string) => Promise<number[]>, allowLexicalOnly?: boolean }} [options={}]
  * @returns {Promise<number>} Count of newly inserted rules.
  */
 export async function seedRules(rules, label, truncateFirst = false, options = {}) {
@@ -52,16 +71,38 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
                 `Embedding dimension mismatch for rule at index ${i}: expected ${config.embedding.dimension}, got ${vec.length}`
             );
         }
+        const normParadigm = normalizeParadigm(safeMeta);
+        const normContent = normalizeRuleContent(rule.content);
+        const replaces = Array.isArray(rule.replaces)
+            ? rule.replaces
+                .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
+                .map((entry) => normalizeRuleContent(entry))
+            : [];
         prepared.push({
             content: rule.content,
-            normalizedContent: normalizeRuleContent(rule.content),
+            normalizedContent: normContent,
+            normParadigm,
+            ruleKey: makeRuleKey(normParadigm, normContent),
             metadata: safeMeta,
+            canonicalMetadata: canonicalJsonStringify(safeMeta),
+            replaces,
             vec: hasNonZeroVector ? vec : null,
         });
     }
 
+    // Refuse destructive reseed if any embedding fell back to a zero/invalid vector
+    // unless caller explicitly opts into lexical-only replacement.
+    if (truncateFirst && options?.allowLexicalOnly !== true) {
+        if (prepared.some((item) => item.vec === null)) {
+            throw new Error(
+                'Aborting destructive reseed: embedding service returned a zero vector; pass { allowLexicalOnly: true } to allow lexical-only replacement'
+            );
+        }
+    }
+
     // 2. Ensure schema is initialized, then run truncation + inserts atomically
     await getDb();
+    const canWriteVec = !hasVecDimensionMismatch();
 
     const seedTx = getRawDb().transaction(() => {
         if (truncateFirst) {
@@ -71,25 +112,92 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
             run(`DELETE FROM frontend_rag_fts WHERE rowid NOT IN (SELECT id FROM frontend_rag)`);
         }
 
-        const existingNormalized = new Set();
+        const existingByKey = new Map();
         if (!truncateFirst) {
             const existingRows = query(
-                `SELECT content FROM frontend_rag WHERE type = 'design_rule' AND status = 'active'`
+                `SELECT id, content, metadata, version_id
+                 FROM frontend_rag
+                 WHERE type = 'design_rule' AND status = 'active'
+                 ORDER BY id DESC`
             );
             for (const row of existingRows) {
-                existingNormalized.add(normalizeRuleContent(row.content));
+                const meta = safeParseMetadata(row.metadata);
+                const key = makeRuleKey(normalizeParadigm(meta), normalizeRuleContent(row.content));
+                if (!existingByKey.has(key)) {
+                    existingByKey.set(key, []);
+                }
+                existingByKey.get(key).push({ id: row.id, version_id: row.version_id || 1 });
             }
         }
 
+        const deprecateRow = (rowId) => {
+            run(`UPDATE frontend_rag SET status = 'deprecated' WHERE id = ?`, [rowId]);
+            run(`DELETE FROM frontend_rag_fts WHERE rowid = ?`, [rowId]);
+            run(`DELETE FROM frontend_rag_vec WHERE id = ?`, [BigInt(rowId)]);
+        };
+
         let count = 0;
         for (const item of prepared) {
-            if (!truncateFirst && existingNormalized.has(item.normalizedContent)) {
+            if (!truncateFirst && existingByKey.has(item.ruleKey)) {
+                // Deprecate any lingering legacy rows targeted by `replaces`
+                for (const legacyNorm of item.replaces) {
+                    const legacyKey = makeRuleKey(item.normParadigm, legacyNorm);
+                    if (legacyKey === item.ruleKey) continue;
+                    const legacyRows = existingByKey.get(legacyKey);
+                    if (legacyRows && legacyRows.length > 0) {
+                        for (const lr of legacyRows) {
+                            deprecateRow(lr.id);
+                        }
+                        existingByKey.delete(legacyKey);
+                    }
+                }
+
+                // Backfill missing vector on matching active row(s) without creating duplicates
+                if (item.vec && canWriteVec) {
+                    const activeRows = existingByKey.get(item.ruleKey);
+                    const buf = Buffer.from(new Float32Array(item.vec).buffer);
+                    for (const activeRow of activeRows) {
+                        const existingVec = query(
+                            `SELECT 1 FROM frontend_rag_vec WHERE id = ?`,
+                            [BigInt(activeRow.id)]
+                        );
+                        if (existingVec.length === 0) {
+                            run(
+                                `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
+                                [BigInt(activeRow.id), buf]
+                            );
+                        }
+                    }
+                }
                 continue;
             }
 
+            let parentId = null;
+            let versionId = 1;
+            if (!truncateFirst && item.replaces.length > 0) {
+                const legacyMatches = [];
+                for (const legacyNorm of item.replaces) {
+                    const legacyKey = makeRuleKey(item.normParadigm, legacyNorm);
+                    const rowsForLegacy = existingByKey.get(legacyKey);
+                    if (rowsForLegacy && rowsForLegacy.length > 0) {
+                        legacyMatches.push(...rowsForLegacy);
+                        existingByKey.delete(legacyKey);
+                    }
+                }
+                if (legacyMatches.length > 0) {
+                    legacyMatches.sort((a, b) => b.id - a.id);
+                    const newestLegacy = legacyMatches[0];
+                    for (const lr of legacyMatches) {
+                        deprecateRow(lr.id);
+                    }
+                    parentId = newestLegacy.id;
+                    versionId = newestLegacy.version_id + 1;
+                }
+            }
+
             const { lastInsertRowid } = run(
-                `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES ('design_rule', ?, ?, NULL, 1, 'active', NULL)`,
-                [item.content, JSON.stringify(item.metadata)]
+                `INSERT INTO frontend_rag (type, content, metadata, parent_id, version_id, status, action_trace) VALUES ('design_rule', ?, ?, ?, ?, 'active', NULL)`,
+                [item.content, item.canonicalMetadata, parentId, versionId]
             );
 
             run(
@@ -97,7 +205,7 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
                 [lastInsertRowid, item.content, String(item.metadata.category || ''), String(item.metadata.paradigm || 'universal')]
             );
 
-            if (item.vec) {
+            if (item.vec && canWriteVec) {
                 const buf = Buffer.from(new Float32Array(item.vec).buffer);
                 run(
                     `INSERT INTO frontend_rag_vec (id, embedding) VALUES (?, ?)`,
@@ -105,7 +213,9 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
                 );
             }
 
-            existingNormalized.add(item.normalizedContent);
+            if (!truncateFirst) {
+                existingByKey.set(item.ruleKey, [{ id: lastInsertRowid, version_id: versionId }]);
+            }
             count++;
             process.stderr.write(`  [${count}/${rules.length}] ${item.metadata.category || 'general'}\r`);
         }
