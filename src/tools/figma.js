@@ -38,6 +38,7 @@ const DIMENSION_META_KEYS = new Set([
     'type',
     '$type',
     'deprecated',
+    '$deprecated',
 ]);
 
 function isPlainObject(v) {
@@ -633,6 +634,64 @@ function formatGradientPosition(pos) {
     throw new Error('Invalid gradient stop position: expected a number, string, or { value, unit } object');
 }
 
+function splitTopLevelStopTokens(stopStr) {
+    const tokens = [];
+    let current = '';
+    let parenDepth = 0;
+    let braceDepth = 0;
+    let quote = null;
+
+    for (let i = 0; i < stopStr.length; i++) {
+        const ch = stopStr[i];
+        if (quote) {
+            current += ch;
+            if (ch === '\\' && i + 1 < stopStr.length) {
+                current += stopStr[++i];
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === '(') {
+            parenDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === ')') {
+            if (parenDepth > 0) parenDepth--;
+            current += ch;
+            continue;
+        }
+        if (ch === '{') {
+            braceDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === '}') {
+            if (braceDepth > 0) braceDepth--;
+            current += ch;
+            continue;
+        }
+        if (parenDepth === 0 && braceDepth === 0 && /\s/.test(ch)) {
+            if (current.length > 0) {
+                tokens.push(current);
+                current = '';
+            }
+            continue;
+        }
+        current += ch;
+    }
+    if (current.length > 0) {
+        tokens.push(current);
+    }
+    return tokens;
+}
+
 function serializeGradient(stops) {
     return stops
         .map((stop) => {
@@ -1126,6 +1185,8 @@ export function generateCssVariables(tokensJsonStr) {
     }
 
     const UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+    const HAS_CSS_UNIT_RE =
+        /%|(?:\d|\.)\s*(?:px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)\b/i;
 
     const resolveTerminalEntry = (startVarName) => {
         let current = entryByVarName.get(startVarName);
@@ -1139,6 +1200,22 @@ export function generateCssVariables(tokensJsonStr) {
             current = entryByVarName.get(nextVar);
         }
         return current || null;
+    };
+
+    const isUnitlessNumericTerminal = (terminal) => {
+        if (!terminal || isStringType(terminal.type)) return false;
+        const raw = terminal.rawValue.trim();
+        if (UNITLESS_NUMBER_RE.test(raw)) return true;
+        const normType = String(terminal.type || '').trim().toLowerCase();
+        return normType === 'number' && !HAS_CSS_UNIT_RE.test(raw);
+    };
+
+    const formatGradientPositionAlias = (posRef) => {
+        const targetVar = resolveAliasTarget(posRef, rawPathToVar, normPathToVar);
+        const terminal = resolveTerminalEntry(targetVar);
+        return isUnitlessNumericTerminal(terminal)
+            ? `calc(var(--${targetVar}) * 100%)`
+            : `var(--${targetVar})`;
     };
 
     const resolveInlineAliases = (str) =>
@@ -1162,21 +1239,26 @@ export function generateCssVariables(tokensJsonStr) {
             finalValue = entry.gradientStops
                 .map((stop) => {
                     if (typeof stop === 'string') {
-                        return resolveInlineAliases(stop.trim());
+                        const tokens = splitTopLevelStopTokens(stop.trim());
+                        if (tokens.length === 0) return '';
+                        if (tokens.length === 1) {
+                            const m = WHOLE_ALIAS_RE.exec(tokens[0]);
+                            return m ? formatGradientPositionAlias(m[1]) : resolveInlineAliases(tokens[0]);
+                        }
+                        const formatted = [resolveInlineAliases(tokens[0])];
+                        for (let i = 1; i < tokens.length; i++) {
+                            const m = WHOLE_ALIAS_RE.exec(tokens[i]);
+                            formatted.push(
+                                m ? formatGradientPositionAlias(m[1]) : resolveInlineAliases(tokens[i])
+                            );
+                        }
+                        return formatted.join(' ');
                     }
                     const colorStr = resolveInlineAliases(formatColorValue(stop.color));
                     let posStr = '';
                     if (typeof stop.position === 'string' && WHOLE_ALIAS_RE.test(stop.position.trim())) {
                         const posRef = WHOLE_ALIAS_RE.exec(stop.position.trim())[1];
-                        const targetVar = resolveAliasTarget(posRef, rawPathToVar, normPathToVar);
-                        const terminal = resolveTerminalEntry(targetVar);
-                        const isUnitlessNumeric =
-                            terminal &&
-                            !isStringType(terminal.type) &&
-                            UNITLESS_NUMBER_RE.test(terminal.rawValue.trim());
-                        posStr = isUnitlessNumeric
-                            ? `calc(var(--${targetVar}) * 100%)`
-                            : `var(--${targetVar})`;
+                        posStr = formatGradientPositionAlias(posRef);
                     } else {
                         posStr = resolveInlineAliases(formatGradientPosition(stop.position));
                     }

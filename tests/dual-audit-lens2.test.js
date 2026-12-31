@@ -1434,3 +1434,221 @@ test('R03 layout #15 & #16: custom elements with _ or . and ASCII-only raw-text 
     assert.ok(nbspStyle.includes('CSS Flexbox'));
     assert.strictEqual(nbspStyle.includes('CSS Grid'), false);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. R04 Lens 2 Regression Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('R04 component-styles #1: comment/string-aware parseFencedBlocks ignores fences inside CSS comments and multiline strings while extracting real fences after contractions', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    // Fenced snippet inside /* ... */ block comment must not shadow live CSS
+    const commentedFence = '/*\n```css\n.old { color: red; }\n```\n*/\n.new { color: green; }';
+    t.mock.method(componentDeps, 'chat', async () => commentedFence);
+    const resComment = await generateComponentStyles('card');
+    assert.strictEqual(resComment.css, commentedFence);
+    assert.ok(resComment.css.includes('.new { color: green; }'));
+    postcss.parse(resComment.css);
+
+    // Fenced snippet inside a multiline backslash-continued CSS string must not shadow live CSS
+    const multilineStringFence =
+        '.code::before { content: "example \\\n```css \\\n.old { color: red; } \\\n``` \\\n"; }\n.new { color: green; }';
+    t.mock.method(componentDeps, 'chat', async () => multilineStringFence);
+    const resMultilineStr = await generateComponentStyles('code block');
+    assert.strictEqual(resMultilineStr.css, multilineStringFence);
+    assert.ok(resMultilineStr.css.includes('.new { color: green; }'));
+    postcss.parse(resMultilineStr.css);
+
+    // Contraction in prose preamble before a real markdown fence must still extract the fence
+    t.mock.method(componentDeps, 'chat', async () => "Here's the CSS:\n```css\n.card { color: red; }\n```");
+    const resContraction = await generateComponentStyles('card');
+    assert.strictEqual(resContraction.css, '.card { color: red; }');
+    postcss.parse(resContraction.css);
+});
+
+test('R04 component-styles #2 & #9 & Carbon P1 #1: rejects parenthesized/mixed/contraction prose while accepting valid multiline HTML/SVG element selector lists and attribute strings', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const invalidProse = [
+        'Here is the CSS (updated)\n.card { color: red; }',
+        'Here is the .card CSS\n.card { color: red; }',
+        'Updated (v2)\n.card { color: red; }',
+        'Card styles (dark)\n.card { color: red; }',
+        "Here's the CSS\n.card { color: red; }",
+        'primary card layout\n.card { color: red; }',
+        'here is your css\n.card { color: red; }',
+    ];
+    for (const bad of invalidProse) {
+        t.mock.method(componentDeps, 'chat', async () => bad);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected prose preamble rejection for: ${bad}`);
+    }
+
+    const validMultiline = [
+        'nav a,\nfooter a { color: blue; }',
+        ':is(\n  header a,\n  footer a\n) { color: blue; }',
+        'ul li a,\nol li a { text-decoration: none; }',
+        'table thead th,\ntable tbody td { padding: 0.5rem; }',
+        'svg use,\nsvg path { fill: currentColor; }',
+        'form label input,\nform label select { display: block; }',
+        ':is(\n  ul li a,\n  ol li a\n) { color: green; }',
+        ".card[title='Here is the CSS (updated)'],\n.panel { color: red; }",
+    ];
+    for (const good of validMultiline) {
+        t.mock.method(componentDeps, 'chat', async () => good);
+        const res = await generateComponentStyles('card');
+        assert.strictEqual(res.css, good, `Expected valid multiline selector to pass: ${good}`);
+        postcss.parse(res.css);
+    }
+});
+
+test('R04 component-styles #7 & #8 & Carbon P2 #3: rejects @at-root/@content/Sass @function while accepting native CSS @function --name()', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const rejectedSass = [
+        '@at-root { .card { color: red; } }',
+        '.card { @content; color: red; }',
+        '@function double($x) { @return $x * 2; } .card { color: red; }',
+        '@function double(x) { result: 1px; } .card { color: red; }',
+    ];
+    for (const snippet of rejectedSass) {
+        t.mock.method(componentDeps, 'chat', async () => snippet);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected Sass at-rule rejection for: ${snippet}`);
+    }
+
+    const nativeCssFn = '@function --double(--x) { result: calc(var(--x) * 2); }\n.card { padding: --double(8px); }';
+    t.mock.method(componentDeps, 'chat', async () => nativeCssFn);
+    const okFn = await generateComponentStyles('card');
+    assert.strictEqual(okFn.css, nativeCssFn);
+    postcss.parse(okFn.css);
+});
+
+test('R04 component-styles #10: splits affirmative "and <verb>" conjunctions while preserving coordinated exclusions', () => {
+    const noGlassEnableHover = buildDeterministicComponentCss('button without glass and enable hover');
+    postcss.parse(noGlassEnableHover);
+    assert.strictEqual(noGlassEnableHover.includes('backdrop-filter'), false);
+    assert.ok(noGlassEnableHover.includes(':hover'));
+
+    const noHoverAddGlass = buildDeterministicComponentCss('button without hover and add glass');
+    postcss.parse(noHoverAddGlass);
+    assert.ok(noHoverAddGlass.includes('backdrop-filter'));
+    assert.strictEqual(noHoverAddGlass.includes(':hover'), false);
+
+    for (const bothNegated of [
+        'button without blur or hover',
+        'button without glass and hover',
+        'button without glass and avoid hover',
+    ]) {
+        const css = buildDeterministicComponentCss(bothNegated);
+        postcss.parse(css);
+        assert.strictEqual(css.includes('backdrop-filter'), false, `Unexpected blur for: ${bothNegated}`);
+        assert.strictEqual(css.includes(':hover'), false, `Unexpected hover for: ${bothNegated}`);
+    }
+});
+
+test('R04 figma #3 & #6: string-form gradient numeric/calc aliases, double-position stops, no double-wrap, and dimension $deprecated metadata', () => {
+    const tokens = {
+        base: {
+            $type: 'dimension',
+            $value: { value: 16, unit: 'px', $deprecated: true },
+        },
+        pos: { $type: 'number', $value: 0.5 },
+        start: { $type: 'number', $value: 0.2 },
+        calcPos: { $type: 'number', $value: 'calc(1 / 2)' },
+        pctPos: { $type: 'dimension', $value: '75%' },
+        gradSimple: {
+            $type: 'gradient',
+            $value: ['red {pos}', 'blue 100%'],
+        },
+        gradCalcNumber: {
+            $type: 'gradient',
+            $value: ['rgb(255, 0, 0) {calcPos}', 'blue {pctPos}'],
+        },
+        gradDoubleStop: {
+            $type: 'gradient',
+            $value: ['red {start} {pos}', 'blue 100%'],
+        },
+        gradPreWrapped: {
+            $type: 'gradient',
+            $value: ['red calc({pos} * 100%)', 'blue 100%'],
+        },
+        gradObjectCalcNumber: {
+            $type: 'gradient',
+            $value: [
+                { color: '#000', position: '{calcPos}' },
+                { color: '#fff', position: '{pctPos}' },
+            ],
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+
+    assert.ok(css.includes('--base: 16px;'));
+    assert.ok(css.includes('--grad-simple: red calc(var(--pos) * 100%), blue 100%;'));
+    assert.ok(css.includes('--grad-calc-number: rgb(255, 0, 0) calc(var(--calc-pos) * 100%), blue var(--pct-pos);'));
+    assert.ok(
+        css.includes('--grad-double-stop: red calc(var(--start) * 100%) calc(var(--pos) * 100%), blue 100%;')
+    );
+    assert.ok(css.includes('--grad-pre-wrapped: red calc(var(--pos) * 100%), blue 100%;'));
+    assert.ok(
+        css.includes('--grad-object-calc-number: #000 calc(var(--calc-pos) * 100%), #fff var(--pct-pos);')
+    );
+});
+
+test('R04 tailwind #4, #5 & Carbon P1 #2: progressive min/max viewport/container units and progressive !important family fallbacks', () => {
+    // #4: dvmin, dvmax, svmin, svmax, lvmin, lvmax, cqmin, cqmax recognized as progressive
+    for (const unit of ['dvmin', 'dvmax', 'svmin', 'svmax', 'lvmin', 'lvmax', 'cqmin', 'cqmax']) {
+        const res = cssToTailwind(`width: 100%; width: 50${unit};`);
+        assert.strictEqual(res.tailwind_classes, '', `Expected fallback chain for ${unit}`);
+        assert.deepStrictEqual(res.unmapped_css, ['width: 100%;', `width: 50${unit};`]);
+    }
+
+    // #5: progressive !important longhand + non-important fallback + progressive shorthand
+    const padChain = cssToTailwind('padding-top: 10cqw !important; padding-top: 1rem; padding: 2cqi;');
+    assert.strictEqual(padChain.tailwind_classes, '');
+    assert.deepStrictEqual(padChain.unmapped_css, [
+        'padding-top: 10cqw !important;',
+        'padding-top: 1rem;',
+        'padding: 2cqi;',
+    ]);
+
+    const flexChain = cssToTailwind('flex-basis: 10cqw !important; flex-basis: 20px; flex: 1 1 20cqi;');
+    assert.strictEqual(flexChain.tailwind_classes, '');
+    assert.deepStrictEqual(flexChain.unmapped_css, [
+        'flex-basis: 10cqw !important;',
+        'flex-basis: 20px;',
+        'flex: 1 1 20cqi;',
+    ]);
+
+    // Carbon P1 #2 (Input B): 4 progressive !important longhands + non-important shorthand fallback + progressive !important shorthand
+    const carbonInputB = cssToTailwind(
+        'padding-top: 2cqi !important; padding-right: 2cqi !important; padding-bottom: 2cqi !important; padding-left: 2cqi !important; padding: 1rem; padding: 3cqi !important;'
+    );
+    assert.strictEqual(carbonInputB.tailwind_classes, '');
+    assert.deepStrictEqual(carbonInputB.unmapped_css, [
+        'padding-top: 2cqi !important;',
+        'padding-right: 2cqi !important;',
+        'padding-bottom: 2cqi !important;',
+        'padding-left: 2cqi !important;',
+        'padding: 1rem;',
+        'padding: 3cqi !important;',
+    ]);
+
+    // Non-progressive !important still blocks non-important overrides cleanly
+    const nonProgImportantAll = cssToTailwind(
+        'padding-top: 2rem !important; padding-right: 2rem !important; padding-bottom: 2rem !important; padding-left: 2rem !important; padding: 1rem; padding: 2cqi;'
+    );
+    assert.strictEqual(nonProgImportantAll.tailwind_classes, 'p-8');
+    assert.deepStrictEqual(nonProgImportantAll.unmapped_css, []);
+
+    const nonProgImportantSingle = cssToTailwind(
+        'padding-top: 2rem !important; padding-top: 1rem; padding: 2cqi;'
+    );
+    assert.strictEqual(nonProgImportantSingle.tailwind_classes, '');
+    assert.deepStrictEqual(nonProgImportantSingle.unmapped_css, [
+        'padding-top: 2rem !important;',
+        'padding: 2cqi;',
+    ]);
+});

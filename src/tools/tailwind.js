@@ -395,7 +395,7 @@ for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
 }
 
 const PROGRESSIVE_CSS_RE =
-    /(?:^|[^a-zA-Z0-9_-])(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|cqi|cqb|cqw|cqh|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b/i;
+    /(?:^|[^a-zA-Z0-9_-])(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|dvmin|dvmax|svmin|svmax|lvmin|lvmax|cqi|cqb|cqw|cqh|cqmin|cqmax|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b/i;
 
 function isProgressiveCssValue(rawValue) {
     return PROGRESSIVE_CSS_RE.test(String(rawValue || ''));
@@ -609,13 +609,13 @@ export function cssToTailwind(cssString) {
     const isBlockedByImportantFamily = (family, decImportant) => {
         if (decImportant) return false;
         const existingShorthand = winning.get(family);
-        if (existingShorthand && existingShorthand.important) {
+        if (existingShorthand && existingShorthand.important && !isProgressiveCssValue(existingShorthand.rawValue)) {
             return true;
         }
         const longhands = SHORTHAND_LONGHAND_MAP[family] || [];
         return longhands.length > 0 && longhands.every((lh) => {
             const entry = winning.get(lh);
-            return Boolean(entry && entry.important);
+            return Boolean(entry && entry.important && !isProgressiveCssValue(entry.rawValue));
         });
     };
 
@@ -751,11 +751,13 @@ export function cssToTailwind(cssString) {
             }
         }
 
-        const wasBlockedLonghand =
-            !fromShorthand &&
-            winning.has(dec.property) &&
-            winning.get(dec.property).important &&
-            !dec.important;
+        const existingLonghand = !fromShorthand ? winning.get(dec.property) : null;
+        const wasBlockedLonghand = Boolean(
+            existingLonghand &&
+            existingLonghand.important &&
+            !dec.important &&
+            !isProgressiveCssValue(existingLonghand.rawValue)
+        );
 
         for (let idx = 0; idx < expanded.length; idx++) {
             upsertWinning(expanded[idx], dec.important, declOrder, idx, fromShorthand, false);
