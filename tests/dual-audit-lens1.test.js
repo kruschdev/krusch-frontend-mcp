@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { inspect, promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -19,6 +19,7 @@ import {
     getDb,
     resetRagEngineForTest,
     canonicalJsonStringify,
+    hasVecDimensionMismatch,
     addRagItem,
     upsertRagItem,
     searchRag,
@@ -853,10 +854,15 @@ test('R02 #1: rag-engine rejects pending async operations when raw DB handle is 
 
 test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline check', withIsolatedMemoryDb(async () => {
     const origDateNow = Date.now;
+    const origError = console.error;
+    console.error = () => {};
     try {
         // Part A: Owner final deadline check fires AFTER schema, migrations, and FTS5 backfill
-        // right before publishing initializedRawDb
+        // right before publishing initializedRawDb / vecDimensionMismatch
         const raw = initDb(':memory:');
+        const sqliteVec = await import('sqlite-vec');
+        sqliteVec.load(raw);
+        const mismatchedDim = config.embedding.dimension === 3 ? 4 : 3;
         raw.exec(`
             CREATE TABLE frontend_rag (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -868,6 +874,10 @@ test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline c
                 status TEXT DEFAULT 'active',
                 action_trace TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE VIRTUAL TABLE frontend_rag_vec USING vec0(
+                id INTEGER PRIMARY KEY,
+                embedding float[${mismatchedDim}]
             );
             INSERT INTO frontend_rag (type, content, metadata, status)
             VALUES ('design_rule', 'Backfill sentinel rule', '{"category":"layout","paradigm":"universal"}', 'active');
@@ -899,11 +909,21 @@ test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline c
             true,
             'Timeout must fire at the final deadline check after FTS5 backfill completes'
         );
+        assert.equal(
+            hasVecDimensionMismatch(),
+            false,
+            'Timed-out initialization must not publish vecDimensionMismatch'
+        );
 
         // Restore real clock and verify state was not poisoned (same handle recovers cleanly)
         Date.now = origDateNow;
         const recovered = await getDb();
         assert.equal(recovered, true);
+        assert.equal(
+            hasVecDimensionMismatch(),
+            true,
+            'Recovered initialization on mismatched vector table must set vecDimensionMismatch'
+        );
 
         // Part B: Secondary waiter with tighter timeoutMs rejects independently without poisoning owner
         resetRagEngineForTest();
@@ -925,6 +945,7 @@ test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline c
         assert.equal(ownerResult, true);
     } finally {
         Date.now = origDateNow;
+        console.error = origError;
     }
 }));
 
@@ -1471,4 +1492,184 @@ test('R03 #6: seedRules persists canonical lowercase paradigm and SQL search mat
     const hybridHitIds = hybridHits.map((r) => r.id);
     assert.ok(hybridHitIds.includes(stored.id), 'Hybrid vector+FTS search must find canonicalized seeded rule');
     assert.ok(hybridHitIds.includes(legacyId), 'Hybrid vector+FTS search must match legacy uppercase VERCEL row for lowercase vercel query');
+
+    const vecOnlyHits = await searchRag(vec, 10, 0.5, 'vercel', null, 'design_rule');
+    const vecOnlyHitIds = vecOnlyHits.map((r) => r.id);
+    assert.ok(vecOnlyHitIds.includes(stored.id), 'Vector-only search must find canonicalized seeded rule');
+    assert.ok(vecOnlyHitIds.includes(legacyId), 'Vector-only search must match legacy uppercase VERCEL row for lowercase vercel query');
+}));
+
+// ── 10. R04 Lens 1 Regression Tests ──────────────────────────────────────────
+
+test('R04 #1: seedRules rejects handle replacement across late acquisition microtasks (6 and 7) without harming DB2', withIsolatedMemoryDb(async () => {
+    const vec = makeUnitVector(config.embedding.dimension, 1, 0.85);
+
+    for (const yieldTicks of [6, 7]) {
+        resetRagEngineForTest();
+        resetDbForTest();
+        await getDb();
+
+        let releaseEmbed;
+        const embedGate = new Promise((resolve) => {
+            releaseEmbed = resolve;
+        });
+
+        const pendingSeed = seedRules(
+            [{ content: 'DB1 replacement', metadata: { category: 'layout', paradigm: 'universal' } }],
+            'db1-swap',
+            true,
+            {
+                embedFn: async () => {
+                    await embedGate;
+                    return vec;
+                },
+            }
+        );
+
+        for (let i = 0; i < yieldTicks; i++) {
+            await Promise.resolve();
+        }
+
+        // Displace DB1 with initialized DB2 containing a sentinel rule
+        resetDbForTest();
+        initDb(':memory:');
+        await getDb();
+        const sentinelId = await addRagItem(
+            'design_rule',
+            `DB2 sentinel rule (ticks=${yieldTicks})`,
+            { category: 'layout', paradigm: 'universal' },
+            vec
+        );
+
+        releaseEmbed();
+
+        await assert.rejects(
+            () => pendingSeed,
+            /Database handle was replaced/,
+            `seedRules displaced at ${yieldTicks} microtasks must reject`
+        );
+
+        const db2Rows = query(`SELECT id, content FROM frontend_rag WHERE type = 'design_rule' AND status = 'active'`);
+        assert.equal(db2Rows.length, 1, `DB2 must retain exactly its sentinel rule (ticks=${yieldTicks})`);
+        assert.equal(db2Rows[0].id, sentinelId);
+        assert.equal(db2Rows[0].content, `DB2 sentinel rule (ticks=${yieldTicks})`);
+    }
+}));
+
+test('R04 #2: getDb() rejects late post-await handle displacement (microtasks 1..8, including 6) and leaves DB2 uninitialized', withIsolatedMemoryDb(async () => {
+    let displacedAtSix = false;
+
+    for (let yieldTicks = 1; yieldTicks <= 8; yieldTicks++) {
+        resetRagEngineForTest();
+        resetDbForTest();
+        await getDb();
+
+        const pending = getDb();
+        for (let i = 0; i < yieldTicks; i++) {
+            await Promise.resolve();
+        }
+
+        const stillPendingBeforeSwap = inspect(pending).includes('<pending>');
+
+        // Close DB1 and open uninitialized DB2
+        resetDbForTest();
+        const db2 = initDb(':memory:');
+
+        if (stillPendingBeforeSwap) {
+            await assert.rejects(
+                () => pending,
+                /Database handle was replaced before initialization completed/,
+                `Displaced getDb() at ${yieldTicks} microtasks must reject`
+            );
+            if (yieldTicks === 6) {
+                displacedAtSix = true;
+            }
+        } else {
+            assert.equal(await pending, true);
+        }
+
+        const db2Tables = db2
+            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'frontend_rag'`)
+            .all();
+        assert.equal(
+            db2Tables.length,
+            0,
+            `Uninitialized DB2 must remain uninitialized after getDb() displacement at ${yieldTicks} microtasks`
+        );
+    }
+
+    assert.equal(displacedAtSix, true, '6-microtask late displacement must be caught and rejected by getDb()');
+}));
+
+test('R04 #3: unified normalizeParadigm and SQLite norm_paradigm match non-ASCII, padded, and empty paradigms bidirectionally in FTS and vector-only search', withIsolatedMemoryDb(async () => {
+    const vec = makeUnitVector(config.embedding.dimension, 5, 0.9);
+
+    const seededCount = await seedRules(
+        [{ content: 'Aurora seeded munich spacing guideline', metadata: { category: 'spacing', paradigm: 'MÜNCHEN' } }],
+        'non-ascii-paradigm',
+        false,
+        { embedFn: async () => vec }
+    );
+    assert.equal(seededCount, 1);
+
+    const seededMunich = query(
+        `SELECT id, metadata FROM frontend_rag WHERE content = 'Aurora seeded munich spacing guideline' AND status = 'active'`
+    )[0];
+    assert.equal(JSON.parse(seededMunich.metadata).paradigm, 'münchen');
+
+    const rawMunichId = await addRagItem(
+        'design_rule',
+        'Aurora raw munich typography guideline',
+        { category: 'typography', paradigm: 'MÜNCHEN' },
+        vec
+    );
+    const paddedVercelId = await addRagItem(
+        'design_rule',
+        'Aurora padded vercel border guideline',
+        { category: 'layout', paradigm: ' VERCEL ' },
+        vec
+    );
+    const emptyParadigmId = await addRagItem(
+        'design_rule',
+        'Aurora empty paradigm universal guideline',
+        { category: 'layout', paradigm: '' },
+        vec
+    );
+    const linearId = await addRagItem(
+        'design_rule',
+        'Aurora linear exclusive guideline',
+        { category: 'layout', paradigm: 'linear' },
+        vec
+    );
+
+    // Verify FTS5 paradigm column was normalized on insert
+    assert.equal(query(`SELECT paradigm FROM frontend_rag_fts WHERE rowid = ?`, [rawMunichId])[0].paradigm, 'münchen');
+    assert.equal(query(`SELECT paradigm FROM frontend_rag_fts WHERE rowid = ?`, [paddedVercelId])[0].paradigm, 'vercel');
+    assert.equal(query(`SELECT paradigm FROM frontend_rag_fts WHERE rowid = ?`, [emptyParadigmId])[0].paradigm, 'universal');
+
+    for (const munichQuery of ['MÜNCHEN', 'münchen']) {
+        const ftsIds = (await searchRagFts('aurora', 10, munichQuery, 'design_rule')).map((r) => r.id);
+        const vecIds = (await searchRag(vec, 10, 0.5, munichQuery, null, 'design_rule')).map((r) => r.id);
+
+        for (const [label, ids] of [['FTS', ftsIds], ['vector-only', vecIds]]) {
+            assert.ok(ids.includes(seededMunich.id), `${label} query "${munichQuery}" must match seeded MÜNCHEN rule`);
+            assert.ok(ids.includes(rawMunichId), `${label} query "${munichQuery}" must match raw MÜNCHEN rule`);
+            assert.ok(ids.includes(emptyParadigmId), `${label} query "${munichQuery}" must match empty-paradigm universal rule`);
+            assert.ok(!ids.includes(paddedVercelId), `${label} query "${munichQuery}" must exclude padded VERCEL rule`);
+            assert.ok(!ids.includes(linearId), `${label} query "${munichQuery}" must exclude linear rule`);
+        }
+    }
+
+    for (const vercelQuery of ['vercel', ' VERCEL ']) {
+        const ftsIds = (await searchRagFts('aurora', 10, vercelQuery, 'design_rule')).map((r) => r.id);
+        const vecIds = (await searchRag(vec, 10, 0.5, vercelQuery, null, 'design_rule')).map((r) => r.id);
+
+        for (const [label, ids] of [['FTS', ftsIds], ['vector-only', vecIds]]) {
+            assert.ok(ids.includes(paddedVercelId), `${label} query "${vercelQuery}" must match padded VERCEL rule`);
+            assert.ok(ids.includes(emptyParadigmId), `${label} query "${vercelQuery}" must match empty-paradigm universal rule`);
+            assert.ok(!ids.includes(seededMunich.id), `${label} query "${vercelQuery}" must exclude seeded MÜNCHEN rule`);
+            assert.ok(!ids.includes(rawMunichId), `${label} query "${vercelQuery}" must exclude raw MÜNCHEN rule`);
+            assert.ok(!ids.includes(linearId), `${label} query "${vercelQuery}" must exclude linear rule`);
+        }
+    }
 }));

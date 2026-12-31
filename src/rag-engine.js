@@ -20,14 +20,21 @@ function tryGetRawDb() {
     }
 }
 
-function assertBoundHandleIntact(boundDb) {
+export function normalizeParadigm(rawParadigm) {
+    const value = rawParadigm && typeof rawParadigm === 'object' ? rawParadigm.paradigm : rawParadigm;
+    if (value === null || value === undefined) return 'universal';
+    const trimmed = String(value).trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : 'universal';
+}
+
+export function assertBoundHandleIntact(boundDb) {
     const currentRawDb = tryGetRawDb();
-    if (!boundDb || !currentRawDb || currentRawDb !== boundDb || boundDb.open === false) {
+    if (!boundDb || !currentRawDb || currentRawDb !== boundDb || currentRawDb !== initializedRawDb || boundDb.open === false) {
         throw new Error('Database handle was replaced before operation completed');
     }
 }
 
-async function acquireOperationDb() {
+export async function acquireOperationDb() {
     const preAwaitRawDb = tryGetRawDb();
     let boundDb;
     try {
@@ -454,6 +461,7 @@ async function getInitializedDb(options = {}) {
 
             // Load sqlite-vec extension
             sqliteVec.load(targetRawDb);
+            targetRawDb.function('norm_paradigm', { deterministic: true }, (raw) => normalizeParadigm(raw));
             checkOwnedBoundary();
             assertInitHandleIntact(targetRawDb);
 
@@ -529,7 +537,7 @@ async function getInitializedDb(options = {}) {
                 const meta = safeParseMetadata(row.metadata);
                 run(
                     `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-                    [row.id, row.content, String(meta.category || ''), String(meta.paradigm || 'universal')]
+                    [row.id, row.content, String(meta.category || ''), normalizeParadigm(meta.paradigm)]
                 );
             }
 
@@ -596,7 +604,16 @@ async function getInitializedDb(options = {}) {
  * @returns {Promise<true>}
  */
 export async function getDb(options = {}) {
-    await getInitializedDb(options);
+    const boundDb = await getInitializedDb(options);
+    const currentRawDb = tryGetRawDb();
+    if (
+        !currentRawDb ||
+        currentRawDb !== boundDb ||
+        currentRawDb !== initializedRawDb ||
+        currentRawDb.open === false
+    ) {
+        throw new Error('Database handle was replaced before initialization completed');
+    }
     return true;
 }
 
@@ -629,7 +646,7 @@ export async function addRagItem(type, content, metadata, embeddingVector = null
         // Index in FTS5 for zero-network BM25 & Hybrid RRF
         run(
             `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-            [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
+            [lastInsertRowid, content, String(safeMeta.category || ''), normalizeParadigm(safeMeta.paradigm)]
         );
 
         if (hasNonZeroVector && !vecDimensionMismatch) {
@@ -718,9 +735,10 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
                  WHERE type = ?
                    AND status = 'active'
                    AND json_valid(metadata)
+                   AND json_type(metadata, ?) IN ('integer', 'real')
                    AND json_extract(metadata, ?) = ?
                  ORDER BY id DESC`,
-                [type, jsonPath, matchValue]
+                [type, jsonPath, jsonPath, matchValue]
             );
         }
 
@@ -779,7 +797,7 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
 
             run(
                 `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-                [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
+                [lastInsertRowid, content, String(safeMeta.category || ''), normalizeParadigm(safeMeta.paradigm)]
             );
 
             if (hasNonZeroVector && !vecDimensionMismatch) {
@@ -800,7 +818,7 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
 
         run(
             `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-            [lastInsertRowid, content, String(safeMeta.category || ''), String(safeMeta.paradigm || 'universal')]
+            [lastInsertRowid, content, String(safeMeta.category || ''), normalizeParadigm(safeMeta.paradigm)]
         );
 
         if (hasNonZeroVector && !vecDimensionMismatch) {
@@ -841,9 +859,11 @@ function searchRagFtsSync(queryText, limit = 5, paradigm = null, itemType = null
         params.push(itemType);
     }
 
-    if (paradigm) {
-        sql += ` AND (LOWER(CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END) IN (LOWER(?), 'universal'))`;
-        params.push(paradigm);
+    const trimmedParadigm = typeof paradigm === 'string' ? paradigm.trim() : '';
+    if (trimmedParadigm.length > 0) {
+        const normQueryParadigm = normalizeParadigm(trimmedParadigm);
+        sql += ` AND (norm_paradigm(CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.paradigm') ELSE NULL END) IN (?, 'universal'))`;
+        params.push(normQueryParadigm);
     }
 
     sql += ` ORDER BY bm25_rank ASC LIMIT ?`;
@@ -927,9 +947,11 @@ export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, par
                     queryParams.push(itemType);
                 }
 
-                if (paradigm) {
-                    querySql += ` AND (LOWER(CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END) IN (LOWER(?), 'universal'))`;
-                    queryParams.push(paradigm);
+                const trimmedParadigm = typeof paradigm === 'string' ? paradigm.trim() : '';
+                if (trimmedParadigm.length > 0) {
+                    const normQueryParadigm = normalizeParadigm(trimmedParadigm);
+                    querySql += ` AND (norm_paradigm(CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.paradigm') ELSE NULL END) IN (?, 'universal'))`;
+                    queryParams.push(normQueryParadigm);
                 }
 
                 querySql += ` ORDER BY score DESC LIMIT ?`;

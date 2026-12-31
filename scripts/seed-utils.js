@@ -4,9 +4,15 @@
  * Centralizes pre-computation of embeddings and executes truncation + inserts
  * inside a single atomic SQLite transaction with idempotent deduplication.
  */
-import { getDb, canonicalJsonStringify, hasVecDimensionMismatch } from '../src/rag-engine.js';
+import {
+    acquireOperationDb,
+    assertBoundHandleIntact,
+    canonicalJsonStringify,
+    hasVecDimensionMismatch,
+    normalizeParadigm,
+} from '../src/rag-engine.js';
 import { getEmbedding, isZeroVector } from '../src/tools/embed.js';
-import { getDb as getRawDb, query, run } from '../src/lib/db.js';
+import { query, run } from '../src/lib/db.js';
 import { config } from '../src/config.js';
 
 function normalizeRuleContent(text) {
@@ -21,20 +27,6 @@ function safeParseMetadata(raw) {
     } catch {
         return {};
     }
-}
-
-function tryGetRawDb() {
-    try {
-        return getRawDb();
-    } catch {
-        return null;
-    }
-}
-
-function normalizeParadigm(rawParadigm) {
-    const value = rawParadigm && typeof rawParadigm === 'object' ? rawParadigm.paradigm : rawParadigm;
-    const trimmed = String(value || 'universal').trim().toLowerCase();
-    return trimmed.length > 0 ? trimmed : 'universal';
 }
 
 function makeRuleKey(normParadigm, normContent) {
@@ -61,8 +53,8 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
     console.log(`Seeding ${rules.length} ${label} rules...`);
 
     // 1. Bind to the initialized database handle before async embedding preparation
-    await getDb();
-    const boundRawDb = getRawDb();
+    const boundRawDb = await acquireOperationDb();
+    assertBoundHandleIntact(boundRawDb);
 
     if (truncateFirst && hasVecDimensionMismatch() && options?.allowLexicalOnly !== true) {
         throw new Error(
@@ -121,7 +113,9 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
     }
 
     // 3. Re-verify the bound handle did not change during async embedding prep, then commit atomically
-    if (tryGetRawDb() !== boundRawDb || boundRawDb.open === false) {
+    try {
+        assertBoundHandleIntact(boundRawDb);
+    } catch {
         throw new Error('Database handle was replaced during seed preparation');
     }
 
