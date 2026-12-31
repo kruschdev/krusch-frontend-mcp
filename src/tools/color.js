@@ -84,7 +84,7 @@ function shiftHue(h, amount) {
  * @returns {{ base: string, complementary: string, analogous: string[], triadic: string[], accessibility: { text_color: string, contrast_ratio: number, wcag_level: string } }}
  */
 export function generateColorPalette(baseHex) {
-    if (!/^#[0-9A-Fa-f]{6}$/.test(baseHex)) {
+    if (typeof baseHex !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(baseHex)) {
         throw new Error('Invalid hex code. Must be in #RRGGBB format.');
     }
 
@@ -103,7 +103,7 @@ export function generateColorPalette(baseHex) {
 
     const textPrimary = contrastWithWhite > contrastWithBlack ? "#FFFFFF" : "#000000";
     const contrast = contrastWithWhite > contrastWithBlack ? contrastWithWhite : contrastWithBlack;
-    const wcagLevel = contrast >= 7.1 ? "AAA" : contrast >= 4.5 ? "AA" : "FAIL";
+    const wcagLevel = contrast >= 7 ? "AAA" : contrast >= 4.5 ? "AA" : "FAIL";
 
     return {
         base: baseHex.toUpperCase(),

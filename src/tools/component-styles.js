@@ -3,6 +3,7 @@
  * LLM-assisted component style generator.
  * Takes a component description and returns CSS variables + properties.
  */
+import postcss from 'postcss';
 import { chat } from '../lib/llm.js';
 import { config } from '../config.js';
 import { queryDesignRules } from './design-rules.js';
@@ -26,6 +27,37 @@ const SYSTEM_PROMPT = `You are an expert CSS engineer. Given a component descrip
 
 Use modern CSS. Be specific with values (not generic). Output only valid CSS code blocks.`;
 
+const CODE_FENCE_RE = /```(?:css|scss)?[ \t]*\r?\n([\s\S]*?)```/gi;
+
+function extractAndValidateCss(rawResponse) {
+    if (typeof rawResponse !== 'string' || rawResponse.trim().length === 0) {
+        throw new Error('Empty response from LLM');
+    }
+
+    const fencedBlocks = [];
+    CODE_FENCE_RE.lastIndex = 0;
+    let match;
+    while ((match = CODE_FENCE_RE.exec(rawResponse)) !== null) {
+        const block = match[1].trim();
+        if (block.length > 0) {
+            fencedBlocks.push(block);
+        }
+    }
+
+    const cleanedCss = fencedBlocks.length > 0
+        ? fencedBlocks.join('\n\n')
+        : rawResponse.trim();
+
+    if (cleanedCss.length === 0) {
+        throw new Error('Empty CSS block from LLM');
+    }
+
+    // Validate syntax via PostCSS; throws CssSyntaxError on malformed CSS
+    postcss.parse(cleanedCss);
+
+    return cleanedCss;
+}
+
 /**
  * Deterministic zero-network CSS fallback generator for offline/serverless environments.
  * @param {string} description
@@ -33,9 +65,11 @@ Use modern CSS. Be specific with values (not generic). Output only valid CSS cod
  */
 export function buildDeterministicComponentCss(description) {
     const lower = String(description || '').toLowerCase();
-    const isGlass = /glass|blur|frosted|translucent/.test(lower);
+    const noGlass = /\b(?:opaque|without\s+blur|no\s+blur|no\s+glass)\b/.test(lower);
+    const noHover = /\b(?:non-interactive|no\s+hover|without\s+hover|static)\b/.test(lower);
+    const isGlass = !noGlass && /glass|blur|frosted|translucent/.test(lower);
     const isButton = /\bbutton\b|\bcta\b|\bpill\b/.test(lower);
-    const hasHover = /hover|lift|interactive/.test(lower);
+    const hasHover = !noHover && (/hover|lift|interactive/.test(lower) || isButton);
 
     const bg = isGlass ? 'rgba(15, 23, 42, 0.65)' : '#111827';
     const border = isGlass ? 'rgba(55, 225, 255, 0.24)' : 'rgba(255, 255, 255, 0.12)';
@@ -62,7 +96,7 @@ export function buildDeterministicComponentCss(description) {
   transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1), border-color 200ms ease, box-shadow 200ms ease;
 }`;
 
-    if (hasHover || isButton) {
+    if (hasHover) {
         css += `
 
 .component-surface:hover {
@@ -91,6 +125,10 @@ export function buildDeterministicComponentCss(description) {
  * @returns {Promise<{css: string, design_context: Array, fallback?: boolean} | {error: string}>}
  */
 export async function generateComponentStyles(description, paradigm = null, options = {}) {
+    if (typeof description !== 'string' || description.trim().length === 0) {
+        return { error: 'Component description must be a non-empty string.' };
+    }
+
     let designContext = [];
     try {
         designContext = await _deps.queryDesignRules(description, paradigm);
@@ -109,8 +147,10 @@ export async function generateComponentStyles(description, paradigm = null, opti
             ollamaConfig
         );
 
+        const cleanedCss = extractAndValidateCss(response);
+
         return {
-            css: response,
+            css: cleanedCss,
             design_context: designContext,
         };
     } catch (e) {
@@ -121,7 +161,7 @@ export async function generateComponentStyles(description, paradigm = null, opti
                 fallback: true,
             };
         }
-        const reason = e.name === 'AbortError' ? 'timeout' : e.message;
+        const reason = e?.name === 'AbortError' ? 'timeout' : (e?.message || String(e));
         return { error: `Failed to generate component styles: ${reason}` };
     }
 }

@@ -211,7 +211,7 @@ const tailwindMap = {
     'line-height: 1;': 'leading-none',
     'line-height: 1.25;': 'leading-tight',
     'line-height: 1.5;': 'leading-normal',
-    'line-height: 1.75;': 'leading-relaxed',
+    'line-height: 1.625;': 'leading-relaxed',
     'line-height: 2;': 'leading-loose',
     'letter-spacing: -0.05em;': 'tracking-tighter',
     'letter-spacing: -0.025em;': 'tracking-tight',
@@ -327,47 +327,135 @@ const tailwindMap = {
 import postcss from 'postcss';
 
 /**
- * Expands CSS shorthand properties (margin, padding) into their directional components.
- * @param {string} property 
- * @param {string} value 
- * @returns {Array<{property: string, value: string}>}
+ * Split a CSS value list by top-level whitespace while respecting parentheses and quotes.
+ * Prevents calc(), min(), max(), clamp(), var(..., fallback), and quoted strings from fracturing.
+ * @param {string} value
+ * @returns {string[]}
  */
-function expandShorthand(property, value) {
-    const parts = value.split(/\s+/);
-    if (parts.length === 1) return [{ property, value }];
+export function splitTopLevelCssValues(value) {
+    const parts = [];
+    let current = '';
+    let parenDepth = 0;
+    let quote = null;
 
-    if (property === 'margin' || property === 'padding') {
+    for (let i = 0; i < value.length; i++) {
+        const ch = value[i];
+        if (quote) {
+            current += ch;
+            if (ch === '\\' && i + 1 < value.length) {
+                current += value[++i];
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === '(') {
+            parenDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === ')') {
+            if (parenDepth > 0) parenDepth--;
+            current += ch;
+            continue;
+        }
+        if (parenDepth === 0 && /\s/.test(ch)) {
+            if (current.length > 0) {
+                parts.push(current);
+                current = '';
+            }
+            continue;
+        }
+        current += ch;
+    }
+    if (current.length > 0) {
+        parts.push(current);
+    }
+    return parts;
+}
+
+const BOX_SIDES = ['top', 'right', 'bottom', 'left'];
+
+/**
+ * Expands CSS shorthand properties (margin, padding, inset) into their directional components.
+ * @param {string} property
+ * @param {string} rawValue
+ * @returns {{ expanded: Array<{property: string, rawValue: string, lookupValue: string}>, fromShorthand: string | null }}
+ */
+function expandShorthand(property, rawValue) {
+    if (property === 'margin' || property === 'padding' || property === 'inset') {
+        const parts = splitTopLevelCssValues(rawValue.trim());
+        if (parts.length < 1 || parts.length > 4) {
+            return {
+                expanded: [{ property, rawValue, lookupValue: rawValue.trim().replace(/\s+/g, ' ') }],
+                fromShorthand: null,
+            };
+        }
         let t, r, b, l;
-        if (parts.length === 2) {
+        if (parts.length === 1) {
+            t = r = b = l = parts[0];
+        } else if (parts.length === 2) {
             t = b = parts[0];
             r = l = parts[1];
         } else if (parts.length === 3) {
             t = parts[0];
             r = l = parts[1];
             b = parts[2];
-        } else if (parts.length === 4) {
+        } else {
             t = parts[0];
             r = parts[1];
             b = parts[2];
             l = parts[3];
-        } else {
-            return [{ property, value }];
         }
-        return [
-            { property: `${property}-top`, value: t },
-            { property: `${property}-right`, value: r },
-            { property: `${property}-bottom`, value: b },
-            { property: `${property}-left`, value: l }
-        ];
+        const prefix = property === 'inset' ? '' : `${property}-`;
+        const values = [t, r, b, l];
+        return {
+            expanded: BOX_SIDES.map((side, idx) => ({
+                property: `${prefix}${side}`,
+                rawValue: values[idx],
+                lookupValue: values[idx].trim().replace(/\s+/g, ' '),
+            })),
+            fromShorthand: property,
+        };
     }
 
-    return [{ property, value }];
+    return {
+        expanded: [{ property, rawValue, lookupValue: rawValue.trim().replace(/\s+/g, ' ') }],
+        fromShorthand: null,
+    };
 }
 
 const MAX_CSS_INPUT_CHARS = 100_000;
 const tailwindLowerMap = Object.fromEntries(
     Object.entries(tailwindMap).map(([k, v]) => [k.toLowerCase(), v])
 );
+
+function lookupTailwindClass(property, lookupValue) {
+    if (property.startsWith('--')) return undefined;
+    const decString = `${property}: ${lookupValue};`;
+    if (Object.hasOwn(tailwindMap, decString)) {
+        return tailwindMap[decString];
+    }
+    const lowerDecString = decString.toLowerCase();
+    if (Object.hasOwn(tailwindLowerMap, lowerDecString)) {
+        return tailwindLowerMap[lowerDecString];
+    }
+    return undefined;
+}
+
+function formatUnmappedDecl(property, rawValue, important) {
+    if (property.startsWith('--') && rawValue.trim().length === 0) {
+        const suffix = important ? (rawValue.endsWith(' ') ? '!important' : ' !important') : '';
+        return `${property}:${rawValue}${suffix};`;
+    }
+    const suffix = important ? ' !important' : '';
+    return `${property}: ${rawValue}${suffix};`;
+}
 
 /**
  * Translate CSS declarations to Tailwind utility classes.
@@ -379,65 +467,162 @@ export function cssToTailwind(cssString) {
         return { tailwind_classes: '', unmapped_css: [] };
     }
 
-    const boundedCss = cssString.length > MAX_CSS_INPUT_CHARS
-        ? cssString.slice(0, MAX_CSS_INPUT_CHARS)
-        : cssString;
+    if (cssString.length > MAX_CSS_INPUT_CHARS) {
+        throw new Error(`CSS input exceeds maximum allowed length of ${MAX_CSS_INPUT_CHARS} characters`);
+    }
 
     const declarations = [];
+    const preservedBlocks = [];
+
     try {
-        const root = postcss.parse(`* { ${boundedCss} }`);
-        root.walkDecls((decl) => {
-            declarations.push({
-                type: 'declaration',
-                property: decl.prop,
-                value: decl.value
-            });
-        });
+        const root = postcss.parse(`* { ${cssString} }`);
+        if (root.nodes.length !== 1 || root.first.type !== 'rule') {
+            return { tailwind_classes: '', unmapped_css: [cssString.trim()] };
+        }
+
+        const children = root.first.nodes || [];
+        const directDecls = [];
+        const directRules = [];
+
+        for (const node of children) {
+            if (node.type === 'decl') {
+                directDecls.push(node);
+            } else if (node.type === 'rule') {
+                directRules.push(node);
+            } else if (node.type === 'atrule') {
+                preservedBlocks.push(node.toString().trim());
+            }
+        }
+
+        const collectDecl = (decl) => {
+            const rawProp = String(decl.prop || '').trim();
+            if (!rawProp) return;
+            const isCustomProp = rawProp.startsWith('--');
+            const prop = isCustomProp ? rawProp : rawProp.toLowerCase();
+            let rawVal = typeof decl.value === 'string' ? decl.value : '';
+            let important = Boolean(decl.important);
+            if (/\s*!important$/i.test(rawVal)) {
+                important = true;
+                rawVal = rawVal.replace(/\s*!important$/i, '').trimEnd();
+            }
+            if (!isCustomProp && rawVal.trim().length === 0) return;
+            declarations.push({ property: prop, rawValue: rawVal, important });
+        };
+
+        for (const decl of directDecls) {
+            collectDecl(decl);
+        }
+
+        // Preserve nested rules, pseudo-class/pseudo-element rules, and distinct multi-selector rules verbatim.
+        for (const rule of directRules) {
+            preservedBlocks.push(rule.toString().trim());
+        }
     } catch {
-        // If it fails to parse, fallback to empty array
-        return { tailwind_classes: '', unmapped_css: [boundedCss] };
+        return { tailwind_classes: '', unmapped_css: [cssString] };
     }
+
+    // Resolve CSS cascade precedence per atomic property (including shorthand <-> longhand & !important).
+    const winning = new Map();
+    let orderCounter = 0;
+
+    for (const dec of declarations) {
+        const { expanded, fromShorthand } = expandShorthand(dec.property, dec.rawValue);
+        const declOrder = orderCounter++;
+
+        for (const item of expanded) {
+            const existing = winning.get(item.property);
+            if (existing && existing.important && !dec.important) {
+                continue;
+            }
+            winning.set(item.property, {
+                property: item.property,
+                rawValue: item.rawValue,
+                lookupValue: item.lookupValue,
+                important: dec.important,
+                order: existing ? existing.order : declOrder,
+                lastOrder: declOrder,
+                fromShorthand,
+            });
+        }
+    }
+
+    // Reconstruct emitted items in deterministic order, collapsing equal 4-side shorthands when clean.
+    const emitted = [];
+    const consumedProps = new Set();
+
+    const tryCollapseFamily = (family, sideProps) => {
+        if (!sideProps.every((p) => winning.has(p) && !consumedProps.has(p))) {
+            return null;
+        }
+        const entries = sideProps.map((p) => winning.get(p));
+        const first = entries[0];
+        const allEqual = entries.every(
+            (e) =>
+                e.lookupValue.toLowerCase() === first.lookupValue.toLowerCase() &&
+                e.rawValue === first.rawValue &&
+                e.important === first.important
+        );
+        if (!allEqual) return null;
+
+        // Collapse to shorthand if the shorthand maps in Tailwind OR all 4 sides originated from that shorthand
+        const shorthandClass = lookupTailwindClass(family, first.lookupValue);
+        const allFromFamily = entries.every((e) => e.fromShorthand === family);
+        if (!shorthandClass && !allFromFamily) return null;
+
+        for (const p of sideProps) consumedProps.add(p);
+        const minOrder = Math.min(...entries.map((e) => e.order));
+        return {
+            property: family,
+            rawValue: first.rawValue,
+            lookupValue: first.lookupValue,
+            important: first.important,
+            order: minOrder,
+        };
+    };
+
+    const shorthandFamilies = [
+        { family: 'padding', sides: BOX_SIDES.map((s) => `padding-${s}`) },
+        { family: 'margin', sides: BOX_SIDES.map((s) => `margin-${s}`) },
+        { family: 'inset', sides: BOX_SIDES },
+    ];
+
+    for (const { family, sides } of shorthandFamilies) {
+        const collapsed = tryCollapseFamily(family, sides);
+        if (collapsed) {
+            emitted.push(collapsed);
+        }
+    }
+
+    for (const [prop, entry] of winning.entries()) {
+        if (consumedProps.has(prop)) continue;
+        emitted.push(entry);
+    }
+
+    emitted.sort((a, b) => a.order - b.order);
 
     const classes = [];
     const unmapped = [];
     const uniqueClasses = new Set();
 
-    for (const dec of declarations) {
-        if (dec.type !== 'declaration') continue;
-
-        const normProp = String(dec.property || '').trim().toLowerCase();
-        const normVal = String(dec.value || '')
-            .trim()
-            .replace(/\s+/g, ' ')
-            .replace(/\s*!important$/i, '')
-            .trim();
-        if (!normProp || !normVal) continue;
-
-        const expanded = expandShorthand(normProp, normVal);
-
-        for (const { property, value } of expanded) {
-            const decString = `${property}: ${value};`;
-            const lowerDecString = decString.toLowerCase();
-            const matchedClass = Object.hasOwn(tailwindMap, decString)
-                ? tailwindMap[decString]
-                : Object.hasOwn(tailwindLowerMap, lowerDecString)
-                    ? tailwindLowerMap[lowerDecString]
-                    : undefined;
-
-            if (matchedClass) {
-                if (!uniqueClasses.has(matchedClass)) {
-                    classes.push(matchedClass);
-                    uniqueClasses.add(matchedClass);
-                }
-            } else {
-                unmapped.push(decString);
+    for (const item of emitted) {
+        const matchedClass = lookupTailwindClass(item.property, item.lookupValue);
+        if (matchedClass) {
+            if (!uniqueClasses.has(matchedClass)) {
+                classes.push(matchedClass);
+                uniqueClasses.add(matchedClass);
             }
+        } else {
+            unmapped.push(formatUnmappedDecl(item.property, item.rawValue, item.important));
         }
+    }
+
+    for (const block of preservedBlocks) {
+        unmapped.push(block);
     }
 
     return {
         tailwind_classes: classes.join(' '),
-        unmapped_css: unmapped
+        unmapped_css: unmapped,
     };
 }
 

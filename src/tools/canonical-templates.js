@@ -14,7 +14,7 @@ const ALT_FAVICON_DATA_URI =
 function renderDeadBoltSvg(suffix, indent = '') {
   const gId = `boltGrad-${suffix}`;
   const rId = `boltRim-${suffix}`;
-  return `<svg class="dead-bolt" viewBox="0 -2 132 218" width="16" height="26" aria-label="13-point lightning bolt">
+  return `<svg xmlns="http://www.w3.org/2000/svg" class="dead-bolt" viewBox="0 -2 132 218" width="16" height="26" aria-label="13-point lightning bolt">
 ${indent}  <defs>
 ${indent}    <linearGradient id="${gId}" x1="78%" y1="4%" x2="18%" y2="96%"><stop offset="0%" stop-color="#6ff1fe"/><stop offset="24%" stop-color="#37e1ff"/><stop offset="48%" stop-color="#7be8ff"/><stop offset="72%" stop-color="#8b6eff"/><stop offset="90%" stop-color="#9d4edd"/><stop offset="100%" stop-color="#d946ef"/></linearGradient>
 ${indent}    <linearGradient id="${rId}" x1="80%" y1="0%" x2="15%" y2="100%"><stop offset="0%" stop-color="#bef8ff"/><stop offset="45%" stop-color="#ffffff"/><stop offset="80%" stop-color="#f5d0fe"/><stop offset="100%" stop-color="#fae8ff"/></linearGradient>
@@ -335,22 +335,32 @@ import {
 export default function VercelCockpitPage() {
   const mounted = useMounted();
   const theme = useAesthetics('cyber');
-  const { data, loading, reload } = useApiQuery('/api/status');
+  const { data, loading, error, reload } = useApiQuery('/api/status');
   const stream = useSSEStream('/api/stream');
 
   if (!mounted) {
     return <div className={theme.bg} />;
   }
 
+  const apiStatus = error ? 'error' : loading ? 'streaming' : data ? 'healthy' : 'idle';
+  const streamStatus =
+    stream.status === 'error'
+      ? 'error'
+      : stream.status === 'streaming'
+        ? 'streaming'
+        : stream.status === 'done'
+          ? 'healthy'
+          : 'idle';
+
   return (
     <AppShell
       title="Krusch Live Cockpit"
       subtitle="Vercel App Router + Sealed Lego Bricks"
-      status={loading ? 'streaming' : 'healthy'}
+      status={apiStatus}
     >
       <div className="grid gap-4 md:grid-cols-3">
-        <MetricCard title="Service" value={data?.service || 'online'} status="healthy" />
-        <MetricCard title="Latency" value={data?.latency || '<1ms'} status="healthy" />
+        <MetricCard title="Service" value={data?.service ?? 'unknown'} status={apiStatus} />
+        <MetricCard title="Latency" value={data?.latency ?? 'n/a'} status={apiStatus} />
         <div className={theme.card}>
           <div className="flex items-center justify-between">
             <button
@@ -360,7 +370,7 @@ export default function VercelCockpitPage() {
             >
               Run Check
             </button>
-            <StatusPill status={stream.status === 'streaming' ? 'streaming' : 'healthy'} />
+            <StatusPill status={streamStatus} />
           </div>
           <pre className="mt-3 text-xs text-zinc-300">{stream.text}</pre>
         </div>
