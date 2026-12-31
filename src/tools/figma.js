@@ -1187,6 +1187,10 @@ export function generateCssVariables(tokensJsonStr) {
     const UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
     const HAS_CSS_UNIT_RE =
         /%|(?:\d|\.)\s*(?:px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)\b/i;
+    const CSS_MATH_FN_RE =
+        /^(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\s*\([\s\S]*\)$/i;
+    const CSS_MATH_KEYWORD_RE =
+        /\b(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp|pi|e|infinity|nearest|up|down|to-zero)\b/gi;
 
     const resolveTerminalEntry = (startVarName) => {
         let current = entryByVarName.get(startVarName);
@@ -1202,12 +1206,33 @@ export function generateCssVariables(tokensJsonStr) {
         return current || null;
     };
 
-    const isUnitlessNumericTerminal = (terminal) => {
-        if (!terminal || isStringType(terminal.type)) return false;
+    const isUnitlessNumericTerminal = (terminal, visited = new Set()) => {
+        if (!terminal || isStringType(terminal.type) || visited.has(terminal.varName)) return false;
+        visited.add(terminal.varName);
         const raw = terminal.rawValue.trim();
         if (UNITLESS_NUMBER_RE.test(raw)) return true;
         const normType = String(terminal.type || '').trim().toLowerCase();
-        return normType === 'number' && !HAS_CSS_UNIT_RE.test(raw);
+        if (normType === 'number' && !HAS_CSS_UNIT_RE.test(raw)) return true;
+        if (
+            (!normType || normType === 'unknown') &&
+            CSS_MATH_FN_RE.test(raw) &&
+            !HAS_CSS_UNIT_RE.test(raw)
+        ) {
+            let allRefsUnitless = true;
+            const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
+            const substituted = raw.replace(aliasRe, (_match, ref) => {
+                const refVar = lookupPathMap(ref, rawPathToVar, normPathToVar);
+                const refTerminal = refVar ? resolveTerminalEntry(refVar) : null;
+                if (!isUnitlessNumericTerminal(refTerminal, new Set(visited))) {
+                    allRefsUnitless = false;
+                }
+                return '1';
+            });
+            if (!allRefsUnitless) return false;
+            const remainder = substituted.replace(CSS_MATH_KEYWORD_RE, '');
+            return /^[0-9.+\-*/(),\s]+$/.test(remainder) && /\d/.test(remainder);
+        }
+        return false;
     };
 
     const formatGradientPositionAlias = (posRef) => {
@@ -1256,9 +1281,14 @@ export function generateCssVariables(tokensJsonStr) {
                     }
                     const colorStr = resolveInlineAliases(formatColorValue(stop.color));
                     let posStr = '';
-                    if (typeof stop.position === 'string' && WHOLE_ALIAS_RE.test(stop.position.trim())) {
-                        const posRef = WHOLE_ALIAS_RE.exec(stop.position.trim())[1];
-                        posStr = formatGradientPositionAlias(posRef);
+                    if (typeof stop.position === 'string') {
+                        const posTokens = splitTopLevelStopTokens(stop.position.trim());
+                        posStr = posTokens
+                            .map((tok) => {
+                                const m = WHOLE_ALIAS_RE.exec(tok);
+                                return m ? formatGradientPositionAlias(m[1]) : resolveInlineAliases(tok);
+                            })
+                            .join(' ');
                     } else {
                         posStr = resolveInlineAliases(formatGradientPosition(stop.position));
                     }

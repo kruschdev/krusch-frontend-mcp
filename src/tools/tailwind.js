@@ -395,10 +395,36 @@ for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
 }
 
 const PROGRESSIVE_CSS_RE =
-    /(?:^|[^a-zA-Z0-9_-])(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|dvmin|dvmax|svmin|svmax|lvmin|lvmax|cqi|cqb|cqw|cqh|cqmin|cqmax|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b/i;
+    /(?:^|[^a-zA-Z0-9_-])(?:(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|[+-]?(?:\d+\.?\d*|\.\d+)(?:dvh|svh|lvh|dvw|svw|lvw|dvmin|dvmax|svmin|svmax|lvmin|lvmax|cqi|cqb|cqw|cqh|cqmin|cqmax|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b)/i;
+
+function stripQuotedAndCustomPropTokens(rawValue) {
+    let out = '';
+    let quote = null;
+    for (let i = 0; i < rawValue.length; i++) {
+        const ch = rawValue[i];
+        if (quote) {
+            if (ch === '\\' && i + 1 < rawValue.length) {
+                i++;
+                continue;
+            }
+            if (ch === quote) {
+                quote = null;
+                out += ' ';
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            out += ' ';
+            continue;
+        }
+        out += ch;
+    }
+    return out.replace(/--[A-Za-z0-9_-]+/g, ' ');
+}
 
 function isProgressiveCssValue(rawValue) {
-    return PROGRESSIVE_CSS_RE.test(String(rawValue || ''));
+    return PROGRESSIVE_CSS_RE.test(stripQuotedAndCustomPropTokens(String(rawValue || '')));
 }
 
 function hasTopLevelVar(parts) {

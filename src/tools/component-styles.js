@@ -32,7 +32,7 @@ const CLOSE_FENCE_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
 const NEGATION_CLAUSE_RE =
     /\b(?:no|without|avoid|disable|omit|exclude|remove)\s+(?:(?:any|a|an|the)\s+)?([^,.;!?]+)/g;
 const CLAUSE_SPLIT_RE =
-    /[,.;!?]+|\b(?:but|however|with|featuring|including|plus)\b|\band\s+(?=(?:enable|enabling|add|adding|include|including|keep|keeping|allow|allowing|with|use|using|apply|applying|feature|featuring|want|wanting|have|having|show|showing|turn\s+on|preserve|preserving|retain|retaining)\b)/i;
+    /[,.;!?]+|\b(?:but|however|with|featuring|including|plus)\b|\band\s+(?=(?:(?:please|also)\s+)?(?:enable|enabling|add|adding|include|including|keep|keeping|allow|allowing|with|use|using|apply|applying|feature|featuring|want|wanting|have|having|show|showing|turn\s+on|preserve|preserving|retain|retaining)\b)/i;
 const GLASS_TERM_RE = /\b(?:glass|glassmorphism|blur|frosted|translucent|backdrop)\b/;
 const HOVER_TERM_RE = /\b(?:hover|lift|interactive)\b/;
 const SASS_ONLY_AT_RULES = new Set([
@@ -55,6 +55,48 @@ const SASS_ONLY_AT_RULES = new Set([
 ]);
 const PROSE_LINE_WORD_RE =
     /^(?:here|here's|below|above|sure|certainly|note|example|following|this|these|those|that|the|an|is|are|was|were|be|been|your|my|our|their|with|without|for|from|into|using|uses|create|creates|provide|provides|implement|implements|styles|styling|css|snippet|component|explanation|updated|generated|please|you|can|will|should|would|just|also|simply|try|hello|world)$/i;
+const HTML_ELEMENT_NAMES = new Set([
+    'a', 'abbr', 'address', 'area', 'article', 'aside', 'audio', 'b', 'base', 'bdi', 'bdo',
+    'blockquote', 'body', 'br', 'button', 'canvas', 'caption', 'cite', 'code', 'col', 'colgroup',
+    'data', 'datalist', 'dd', 'del', 'details', 'dfn', 'dialog', 'div', 'dl', 'dt', 'em', 'embed',
+    'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'head', 'header', 'hgroup', 'hr', 'html', 'i', 'iframe', 'img', 'input', 'ins', 'kbd', 'label',
+    'legend', 'li', 'link', 'main', 'map', 'mark', 'menu', 'meta', 'meter', 'nav', 'noscript',
+    'object', 'ol', 'optgroup', 'option', 'output', 'p', 'param', 'picture', 'pre', 'progress',
+    'q', 'rp', 'rt', 'ruby', 's', 'samp', 'script', 'search', 'section', 'select', 'slot', 'small',
+    'source', 'span', 'strong', 'style', 'sub', 'summary', 'sup', 'table', 'tbody', 'td',
+    'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'title', 'tr', 'track', 'u', 'ul',
+    'var', 'video', 'wbr', 'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline',
+    'polygon', 'text', 'tspan', 'defs', 'symbol', 'use', 'clippath', 'mask', 'pattern',
+    'lineargradient', 'radialgradient', 'stop', 'filter', 'foreignobject', 'image',
+]);
+
+function hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen) {
+    const commentLineNl = rawResponse.indexOf('\n', commentCloseIdx);
+    if (commentLineNl === -1) return false;
+
+    let pos = commentLineNl + 1;
+    const totalLen = rawResponse.length;
+    while (pos <= totalLen) {
+        const nlIdx = rawResponse.indexOf('\n', pos);
+        const rawEnd = nlIdx === -1 ? totalLen : nlIdx;
+        const end = rawEnd > pos && rawResponse[rawEnd - 1] === '\r' ? rawEnd - 1 : rawEnd;
+        const scanLine = rawResponse.slice(pos, end);
+
+        const closeMatch = CLOSE_FENCE_RE.exec(scanLine);
+        if (closeMatch && closeMatch[1].length >= fenceLen) {
+            return true;
+        }
+        const openMatch = OPEN_FENCE_RE.exec(scanLine);
+        if (openMatch && openMatch[2].trim().length > 0 && !openMatch[2].includes('`')) {
+            return false;
+        }
+
+        if (nlIdx === -1) break;
+        pos = nlIdx + 1;
+    }
+    return false;
+}
 
 function parseFencedBlocks(rawResponse) {
     const blocks = [];
@@ -64,6 +106,8 @@ function parseFencedBlocks(rawResponse) {
     let currentLines = [];
     let inBlockComment = false;
     let multilineQuote = null;
+    let fenceInBlockComment = false;
+    let fenceMultilineQuote = null;
 
     let lineStart = 0;
     const totalLen = rawResponse.length;
@@ -86,6 +130,8 @@ function parseFencedBlocks(rawResponse) {
                     const info = openMatch[2].trim();
                     fenceLang = info ? info.split(/\s+/)[0].toLowerCase() : '';
                     currentLines = [];
+                    fenceInBlockComment = false;
+                    fenceMultilineQuote = null;
                     if (nlIdx === -1) break;
                     lineStart = nlIdx + 1;
                     continue;
@@ -117,11 +163,38 @@ function parseFencedBlocks(rawResponse) {
                     }
                     continue;
                 }
+                if (ch === '`') {
+                    let runLen = 1;
+                    while (i + runLen < line.length && line[i + runLen] === '`') {
+                        runLen++;
+                    }
+                    let searchPos = i + runLen;
+                    let closedAt = -1;
+                    while (searchPos < line.length) {
+                        const nextTick = line.indexOf('`', searchPos);
+                        if (nextTick === -1) break;
+                        let closeLen = 1;
+                        while (nextTick + closeLen < line.length && line[nextTick + closeLen] === '`') {
+                            closeLen++;
+                        }
+                        if (closeLen === runLen) {
+                            closedAt = nextTick + closeLen - 1;
+                            break;
+                        }
+                        searchPos = nextTick + closeLen;
+                    }
+                    i = closedAt !== -1 ? closedAt : i + runLen - 1;
+                    continue;
+                }
                 if (ch === '/' && line[i + 1] === '*') {
-                    const globalIdx = lineStart + i;
-                    if (rawResponse.indexOf('*/', globalIdx + 2) !== -1) {
-                        inBlockComment = true;
-                        i++;
+                    const isPathWildcard =
+                        i > 0 && /[A-Za-z0-9_.\-/]/.test(line[i - 1]) && !/[{};]/.test(line);
+                    if (!isPathWildcard) {
+                        const globalIdx = lineStart + i;
+                        if (rawResponse.indexOf('*/', globalIdx + 2) !== -1) {
+                            inBlockComment = true;
+                            i++;
+                        }
                     }
                     continue;
                 }
@@ -145,8 +218,21 @@ function parseFencedBlocks(rawResponse) {
             continue;
         }
 
+        const isCssFence = fenceLang === 'css' || fenceLang === '';
         const closeMatch = CLOSE_FENCE_RE.exec(line);
-        if (closeMatch && closeMatch[1].length >= fenceLen) {
+        let shouldCloseFence = Boolean(closeMatch && closeMatch[1].length >= fenceLen);
+
+        if (shouldCloseFence && isCssFence && fenceInBlockComment) {
+            const commentCloseIdx = rawResponse.indexOf('*/', lineStart);
+            if (
+                commentCloseIdx !== -1 &&
+                hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen)
+            ) {
+                shouldCloseFence = false;
+            }
+        }
+
+        if (shouldCloseFence) {
             blocks.push({
                 lang: fenceLang,
                 content: currentLines.join('\n').trim(),
@@ -155,8 +241,51 @@ function parseFencedBlocks(rawResponse) {
             fenceLen = 0;
             fenceLang = '';
             currentLines = [];
+            fenceInBlockComment = false;
+            fenceMultilineQuote = null;
         } else {
             currentLines.push(line);
+            if (isCssFence) {
+                let quote = fenceMultilineQuote;
+                let staysOpen = false;
+                for (let i = 0; i < line.length; i++) {
+                    const ch = line[i];
+                    if (fenceInBlockComment) {
+                        if (ch === '*' && line[i + 1] === '/') {
+                            fenceInBlockComment = false;
+                            i++;
+                        }
+                        continue;
+                    }
+                    if (quote) {
+                        if (ch === '\\') {
+                            if (i + 1 === line.length) {
+                                staysOpen = true;
+                                break;
+                            }
+                            i++;
+                            continue;
+                        }
+                        if (ch === quote) {
+                            quote = null;
+                        }
+                        continue;
+                    }
+                    if (ch === '\\') {
+                        i++;
+                        continue;
+                    }
+                    if (ch === '/' && line[i + 1] === '*') {
+                        fenceInBlockComment = true;
+                        i++;
+                        continue;
+                    }
+                    if (ch === '"' || ch === "'") {
+                        quote = ch;
+                    }
+                }
+                fenceMultilineQuote = quote && staysOpen ? quote : null;
+            }
         }
 
         if (nlIdx === -1) break;
@@ -211,6 +340,10 @@ function hasProseColonInSelector(selector) {
                 continue;
             }
             if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '\\') {
+            i++;
             continue;
         }
         if (ch === '"' || ch === "'") {
@@ -278,6 +411,10 @@ function hasInvalidSelectorParens(line) {
             if (ch === quote) quote = null;
             continue;
         }
+        if (ch === '\\') {
+            i++;
+            continue;
+        }
         if (ch === '"' || ch === "'") {
             quote = ch;
             continue;
@@ -304,10 +441,10 @@ function hasInvalidSelectorParens(line) {
     return false;
 }
 
-function hasUnquotedApostrophe(line) {
+function hasUnquotedApostrophe(line, initialParenDepth = 0) {
     let quote = null;
     let bracketDepth = 0;
-    let parenDepth = 0;
+    let parenDepth = initialParenDepth;
 
     for (let i = 0; i < line.length; i++) {
         const ch = line[i];
@@ -319,15 +456,21 @@ function hasUnquotedApostrophe(line) {
             if (ch === quote) quote = null;
             continue;
         }
+        if (ch === '\\') {
+            i++;
+            continue;
+        }
         if (ch === '"') {
             quote = '"';
             continue;
         }
-        if (ch === "'") {
+        if (ch === "'" || ch === '\u2019') {
             if (bracketDepth === 0 && parenDepth === 0) {
                 return true;
             }
-            quote = "'";
+            if (ch === "'") {
+                quote = "'";
+            }
             continue;
         }
         if (ch === '[') {
@@ -365,6 +508,13 @@ function splitTopLevelCommas(line) {
                 current += line[++i];
             } else if (ch === quote) {
                 quote = null;
+            }
+            continue;
+        }
+        if (ch === '\\') {
+            current += ch;
+            if (i + 1 < line.length) {
+                current += line[++i];
             }
             continue;
         }
@@ -419,6 +569,13 @@ function stripAttrAndPseudoContent(seg) {
             }
             continue;
         }
+        if (ch === '\\') {
+            out += ch;
+            if (i + 1 < seg.length) {
+                out += seg[++i];
+            }
+            continue;
+        }
         if (ch === '"' || ch === "'") {
             quote = ch;
             out += ch;
@@ -436,6 +593,8 @@ function stripAttrAndPseudoContent(seg) {
                     } else if (c === q) {
                         q = null;
                     }
+                } else if (c === '\\') {
+                    j++;
                 } else if (c === '"' || c === "'") {
                     q = c;
                 } else if (c === '[') {
@@ -469,6 +628,8 @@ function stripAttrAndPseudoContent(seg) {
                         } else if (c === q) {
                             q = null;
                         }
+                    } else if (c === '\\') {
+                        j++;
                     } else if (c === '"' || c === "'") {
                         q = c;
                     } else if (c === '(') {
@@ -493,7 +654,9 @@ function isProseLikeSelectorLine(line, { inParen = false, inSelectorList = false
     const trimmed = line.trim();
     if (!trimmed) return false;
     if (/[.!?;]$/.test(trimmed)) return true;
-    if (hasInvalidSelectorParens(trimmed) || hasUnquotedApostrophe(trimmed)) return true;
+    if (hasInvalidSelectorParens(trimmed) || hasUnquotedApostrophe(trimmed, inParen ? 1 : 0)) {
+        return true;
+    }
 
     const segments = splitTopLevelCommas(trimmed);
     for (const rawSeg of segments) {
@@ -505,7 +668,11 @@ function isProseLikeSelectorLine(line, { inParen = false, inSelectorList = false
         const plainAlphaWords = tokens.filter((t) => /^[A-Za-z]+$/.test(t));
         if (
             tokens.length >= 2 &&
-            plainAlphaWords.some((w) => PROSE_LINE_WORD_RE.test(w) || /^[A-Z][a-z]+$/.test(w))
+            plainAlphaWords.some(
+                (w) =>
+                    PROSE_LINE_WORD_RE.test(w) ||
+                    (/^[A-Z][a-z]+$/.test(w) && !HTML_ELEMENT_NAMES.has(w.toLowerCase()))
+            )
         ) {
             return true;
         }
@@ -532,6 +699,10 @@ function updateSelectorParenDepth(line, initialDepth) {
                 continue;
             }
             if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '\\') {
+            i++;
             continue;
         }
         if (ch === '"' || ch === "'") {
@@ -579,6 +750,9 @@ function validateParsedStylesheet(root) {
         if (hasProseColonInSelector(withoutComments)) {
             throw new Error(`Invalid prose label in CSS selector: '${rule.selector.trim()}'`);
         }
+        if (hasInvalidSelectorParens(withoutComments) || hasUnquotedApostrophe(withoutComments)) {
+            throw new Error(`Invalid prose or unexpected syntax in CSS selector: '${rule.selector.trim()}'`);
+        }
 
         const lines = withoutComments
             .split(/\r?\n/)
@@ -590,10 +764,15 @@ function validateParsedStylesheet(root) {
             let prevEndedWithComma = false;
             for (let i = 0; i < lines.length; i++) {
                 const curr = lines[i];
+                const nextStartsWithComma = i < lines.length - 1 && lines[i + 1].startsWith(',');
                 if (
                     isProseLikeSelectorLine(curr, {
                         inParen: parenDepth > 0,
-                        inSelectorList: curr.endsWith(',') || prevEndedWithComma,
+                        inSelectorList:
+                            curr.endsWith(',') ||
+                            curr.startsWith(',') ||
+                            prevEndedWithComma ||
+                            nextStartsWithComma,
                     })
                 ) {
                     throw new Error(`Invalid multiline selector or prose preamble: '${curr}'`);

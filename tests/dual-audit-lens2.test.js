@@ -1652,3 +1652,161 @@ test('R04 tailwind #4, #5 & Carbon P1 #2: progressive min/max viewport/container
         'padding: 2cqi;',
     ]);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. R05 Lens 2 Regression Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('R05 component-styles (Carbon P1 #1, Astra P2 #4, #5): inline code spans, prose path wildcards, and commented closing fences inside CSS blocks', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    // Carbon P1 #1: Inline code `/*` before fenced CSS containing /* ... */
+    const inlineCodeBeforeFence =
+        'Use `/*` for comments in CSS:\n```css\n/* card */\n.card { color: red; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => inlineCodeBeforeFence);
+    const resInline = await generateComponentStyles('card');
+    assert.strictEqual(resInline.css, '/* card */\n.card { color: red; }');
+    postcss.parse(resInline.css);
+
+    // Multi-backtick inline code span `` `/*` `` before fenced CSS
+    const multiTickInline =
+        'Mention `` `/*` `` in prose:\n```css\n/* ok */\n.card { color: blue; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => multiTickInline);
+    const resMultiTick = await generateComponentStyles('card');
+    assert.strictEqual(resMultiTick.css, '/* ok */\n.card { color: blue; }');
+    postcss.parse(resMultiTick.css);
+
+    // Astra P2 #4: Prose path wildcard /docs/*: before fenced CSS containing /* ... */
+    const wildcardBeforeFence =
+        'Applies to /docs/*:\n```css\n/* docs card */\n.card { padding: 1rem; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => wildcardBeforeFence);
+    const resWildcard = await generateComponentStyles('card');
+    assert.strictEqual(resWildcard.css, '/* docs card */\n.card { padding: 1rem; }');
+    postcss.parse(resWildcard.css);
+
+    // Astra P2 #5: Closing fence inside /* ... */ inside an outer fenced CSS block
+    const commentedCloseFence =
+        '```css\n/*\n```\n*/\n.card { color: green; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => commentedCloseFence);
+    const resCommentedClose = await generateComponentStyles('card');
+    assert.strictEqual(resCommentedClose.css, '/*\n```\n*/\n.card { color: green; }');
+    postcss.parse(resCommentedClose.css);
+
+    // Unclosed CSS comment inside fence must still be rejected
+    const unclosedCommentInFence = '```css\n/* unclosed comment\n.card { color: red; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => unclosedCommentInFence);
+    const resUnclosedComment = await generateComponentStyles('card');
+    assert.ok(resUnclosedComment.error, 'Expected unclosed CSS comment inside fence to fail');
+});
+
+test('R05 component-styles (Carbon P1 #2, #3; Astra P1 #1; Astra P2 #6, #7, #8): escaped selectors, multiline :lang(), leading-comma lists, capitalized HTML tags, and single/multiline prose rejection', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    // Valid selectors that must pass
+    const validSelectors = [
+        ":lang(\n  'en',\n  'fr'\n) { color: red; }",
+        '.bg-\\(--brand\\),\n.panel { color: red; }',
+        ".it\\'s-ok,\n.panel { color: red; }",
+        '.hover\\:bg-red,\n.panel { color: red; }',
+        'ul li a\n, ol li a { color: red; }',
+        '.card,\nMain .title { color: red; }',
+    ];
+    for (const good of validSelectors) {
+        t.mock.method(componentDeps, 'chat', async () => good);
+        const res = await generateComponentStyles('card');
+        assert.strictEqual(res.css, good, `Expected valid selector to pass: ${good}`);
+        postcss.parse(res.css);
+    }
+
+    // Invalid single-line and multiline prose that must be rejected
+    const invalidSelectors = [
+        'Here is the CSS (updated) .card { color: red; }',
+        "Here's the user's .card { color: red; }",
+        'Here\u2019s how\n.card {color:red}',
+        'Here\u2019s the CSS .card {color:red}',
+        'Card styles\n.card { color: red; }',
+    ];
+    for (const bad of invalidSelectors) {
+        t.mock.method(componentDeps, 'chat', async () => bad);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected prose selector rejection for: ${bad}`);
+    }
+});
+
+test('R05 component-styles (Astra P2 #9): politeness modifier affirmative conjunctions enable affirmative effects while plain coordinated exclusions remain suppressed', () => {
+    const politeEnable = buildDeterministicComponentCss('button without glass and please enable hover');
+    postcss.parse(politeEnable);
+    assert.strictEqual(politeEnable.includes('backdrop-filter'), false);
+    assert.ok(politeEnable.includes(':hover'));
+
+    const alsoAdd = buildDeterministicComponentCss('button without hover and also add glass');
+    postcss.parse(alsoAdd);
+    assert.ok(alsoAdd.includes('backdrop-filter'));
+    assert.strictEqual(alsoAdd.includes(':hover'), false);
+
+    const bothSuppressed = buildDeterministicComponentCss('button without glass and hover');
+    postcss.parse(bothSuppressed);
+    assert.strictEqual(bothSuppressed.includes('backdrop-filter'), false);
+    assert.strictEqual(bothSuppressed.includes(':hover'), false);
+});
+
+test('R05 figma (Astra P1 #2 & #3): untyped unitless math expressions and object-form multi-token gradient stop positions', () => {
+    const tokens = {
+        a: { $value: 1 },
+        px: { $value: '10px' },
+        half: { $value: 'calc(1/2)' },
+        chainedUnitless: { $value: 'calc({a} / 2)' },
+        chainedDim: { $value: 'calc({px} / 2)' },
+        mixedDim: { $value: 'calc(50% - 10px)' },
+        p: { $value: 0.25 },
+        gradMath: {
+            $type: 'gradient',
+            $value: [
+                { color: 'red', position: '{half}' },
+                { color: 'orange', position: '{chainedUnitless}' },
+                { color: 'green', position: '{chainedDim}' },
+                { color: 'blue', position: '{mixedDim}' },
+            ],
+        },
+        gradObjDoublePos: {
+            $type: 'gradient',
+            $value: [
+                { color: 'red', position: '{p} 80%' },
+                { color: 'blue', position: '100%' },
+            ],
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+
+    assert.ok(
+        css.includes(
+            '--grad-math: red calc(var(--half) * 100%), orange calc(var(--chained-unitless) * 100%), green var(--chained-dim), blue var(--mixed-dim);'
+        )
+    );
+    assert.ok(
+        css.includes('--grad-obj-double-pos: red calc(var(--p) * 100%) 80%, blue 100%;')
+    );
+});
+
+test('R05 tailwind (Astra P2 #10): custom property names and quoted strings do not trigger false progressive fallbacks, while real progressive fallbacks and leading-dot units stay progressive', () => {
+    const customPropNotProgressive = cssToTailwind('width: 100%; width: var(--space-1dvmin);');
+    assert.strictEqual(customPropNotProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(customPropNotProgressive.unmapped_css, ['width: var(--space-1dvmin);']);
+
+    const quotedNotProgressive = cssToTailwind('content: "hello"; content: "2cqmin";');
+    assert.strictEqual(quotedNotProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(quotedNotProgressive.unmapped_css, ['content: "2cqmin";']);
+
+    const varFallbackProgressive = cssToTailwind('width: 100%; width: var(--space-1dvmin, 10cqi);');
+    assert.strictEqual(varFallbackProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(varFallbackProgressive.unmapped_css, [
+        'width: 100%;',
+        'width: var(--space-1dvmin, 10cqi);',
+    ]);
+
+    const leadingDotProgressive = cssToTailwind('width: 100%; width: .5cqi;');
+    assert.strictEqual(leadingDotProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(leadingDotProgressive.unmapped_css, ['width: 100%;', 'width: .5cqi;']);
+});
