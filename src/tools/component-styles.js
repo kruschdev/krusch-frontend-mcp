@@ -31,9 +31,28 @@ const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,})([^\r\n]*)$/;
 const CLOSE_FENCE_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
 const NEGATION_CLAUSE_RE =
     /\b(?:no|without|avoid|disable|omit|exclude|remove)\s+(?:(?:any|a|an|the)\s+)?([^,.;!?]+)/g;
-const CONTRAST_SPLIT_RE = /\b(?:but|however|with|featuring|including|plus)\b/;
+const CLAUSE_SPLIT_RE = /[,.;!?]+|\b(?:but|however|with|featuring|including|plus)\b/i;
 const GLASS_TERM_RE = /\b(?:glass|glassmorphism|blur|frosted|translucent|backdrop)\b/;
 const HOVER_TERM_RE = /\b(?:hover|lift|interactive)\b/;
+const SASS_ONLY_AT_RULES = new Set([
+    'mixin',
+    'include',
+    'extend',
+    'use',
+    'forward',
+    'function',
+    'return',
+    'each',
+    'for',
+    'while',
+    'if',
+    'else',
+    'debug',
+    'warn',
+    'error',
+]);
+const PROSE_LINE_WORD_RE =
+    /^(?:here|here's|below|above|sure|certainly|note|example|following|this|these|those|that|the|a|an|is|are|was|were|be|been|your|my|our|their|with|without|for|from|into|using|uses|use|create|creates|provide|provides|implement|implements|styles|styling|css|snippet|component|explanation|updated|generated|please|you|can|will|should|would|just|also|simply|try|hello|world)$/i;
 
 function parseFencedBlocks(rawResponse) {
     const lines = rawResponse.split(/\r?\n/);
@@ -144,6 +163,80 @@ function hasProseColonInSelector(selector) {
     return false;
 }
 
+function hasUnquotedBacktick(text) {
+    let quote = null;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+            if (ch === '\\') {
+                i++;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '/' && text[i + 1] === '*') {
+            const end = text.indexOf('*/', i + 2);
+            if (end === -1) break;
+            i = end + 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '`') {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isProseLikeSelectorLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    if (/[.!?;]$/.test(trimmed)) return true;
+
+    const segments = trimmed.split(',');
+    for (const rawSeg of segments) {
+        const seg = rawSeg.trim();
+        if (!seg) continue;
+        if (/[.#[\]:()*&>+~]/.test(seg)) continue;
+        const words = seg.split(/\s+/);
+        if (words.length >= 3) return true;
+        if (
+            words.length === 2 &&
+            words.some((w) => /'/.test(w) || PROSE_LINE_WORD_RE.test(w) || /^[A-Z][a-z]/.test(w))
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function updateSelectorParenDepth(line, initialDepth) {
+    let depth = initialDepth;
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+            if (ch === '\\') {
+                i++;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '(') depth++;
+        else if (ch === ')' && depth > 0) depth--;
+    }
+    return depth;
+}
+
 function validateParsedStylesheet(root) {
     let declCount = 0;
 
@@ -159,6 +252,10 @@ function validateParsedStylesheet(root) {
     });
 
     root.walkAtRules((atRule) => {
+        const ruleName = String(atRule.name || '').trim().toLowerCase();
+        if (SASS_ONLY_AT_RULES.has(ruleName)) {
+            throw new Error(`Unsupported Sass/SCSS at-rule: '@${atRule.name}'`);
+        }
         if (hasUnquotedScssVariable(String(atRule.params || ''))) {
             throw new Error(`Unsupported SCSS variable reference in at-rule '@${atRule.name}'`);
         }
@@ -176,10 +273,24 @@ function validateParsedStylesheet(root) {
             .filter(Boolean);
 
         if (lines.length > 1) {
-            for (let i = 0; i < lines.length - 1; i++) {
-                if (!lines[i].endsWith(',') && !lines[i + 1].startsWith(',')) {
-                    throw new Error(`Invalid multiline selector or prose preamble: '${lines[i]}'`);
+            let parenDepth = 0;
+            for (let i = 0; i < lines.length; i++) {
+                const curr = lines[i];
+                if (isProseLikeSelectorLine(curr)) {
+                    throw new Error(`Invalid multiline selector or prose preamble: '${curr}'`);
                 }
+                const depthAfterCurr = updateSelectorParenDepth(curr, parenDepth);
+                if (i < lines.length - 1) {
+                    const next = lines[i + 1];
+                    const validContinuation =
+                        depthAfterCurr > 0 ||
+                        /[,>+~(]$/.test(curr) ||
+                        /^[,.)>+~.#[:*&]/.test(next);
+                    if (!validContinuation) {
+                        throw new Error(`Invalid multiline selector or prose preamble: '${curr}'`);
+                    }
+                }
+                parenDepth = depthAfterCurr;
             }
         }
     });
@@ -215,8 +326,8 @@ function extractAndValidateCss(rawResponse) {
         throw new Error('Empty CSS block from LLM');
     }
 
-    if (/```/.test(cleanedCss)) {
-        throw new Error('Unexpected markdown code fence in CSS output');
+    if (hasUnquotedBacktick(cleanedCss)) {
+        throw new Error('Unexpected unquoted backtick or markdown fence in CSS output');
     }
 
     // Validate syntax via PostCSS; throws CssSyntaxError on malformed CSS
@@ -236,15 +347,18 @@ export function buildDeterministicComponentCss(description) {
     let noGlass = /\bopaque\b/.test(lower);
     let noHover = /\b(?:non-interactive|static)\b/.test(lower);
 
-    NEGATION_CLAUSE_RE.lastIndex = 0;
-    let negMatch;
-    while ((negMatch = NEGATION_CLAUSE_RE.exec(lower)) !== null) {
-        const clause = negMatch[1].split(CONTRAST_SPLIT_RE)[0];
-        if (GLASS_TERM_RE.test(clause)) {
-            noGlass = true;
-        }
-        if (HOVER_TERM_RE.test(clause)) {
-            noHover = true;
+    const clauses = lower.split(CLAUSE_SPLIT_RE);
+    for (const rawClause of clauses) {
+        NEGATION_CLAUSE_RE.lastIndex = 0;
+        let negMatch;
+        while ((negMatch = NEGATION_CLAUSE_RE.exec(rawClause)) !== null) {
+            const negated = negMatch[1];
+            if (GLASS_TERM_RE.test(negated)) {
+                noGlass = true;
+            }
+            if (HOVER_TERM_RE.test(negated)) {
+                noHover = true;
+            }
         }
     }
 

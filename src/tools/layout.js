@@ -23,6 +23,10 @@ const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
 const NON_VISUAL_TAGS = new Set(['script', 'style', 'title']);
 const TARGET_ATTR_NAME_RE = /^(?:class|id|role|data-[a-z0-9_-]+)$/i;
 const GRID_KEYWORD_RE = /\b(?:grid|dashboard|gallery|cards|columns|matrix|table)\b/i;
+const HTML_WS_RE = /[\t\n\f\r ]/;
+const TAG_NAME_DELIM_RE = /[\t\n\f\r />]/;
+const ATTR_NAME_STOP_RE = /[\t\n\f\r =/>"']/;
+const UNQUOTED_ATTR_STOP_RE = /[\t\n\f\r >]/;
 
 function normalizeAttrTokens(rawVal) {
     return String(rawVal)
@@ -55,18 +59,12 @@ function hasGridStructuralSignals(htmlString) {
             continue;
         }
 
-        // Read opening tag name
+        // Read opening tag name up to true HTML tag-name delimiters (ASCII whitespace, '/', or '>')
         let pos = lt + 1;
-        while (pos < len && /[a-zA-Z0-9:-]/.test(html[pos])) {
+        while (pos < len && !TAG_NAME_DELIM_RE.test(html[pos])) {
             pos++;
         }
         const tagName = html.slice(lt + 1, pos).toLowerCase();
-
-        // Tag name must terminate at whitespace, '/', or '>'
-        if (pos < len && !/[\s/>]/.test(html[pos])) {
-            i = pos;
-            continue;
-        }
 
         const inspectAttrs = !NON_VISUAL_TAGS.has(tagName);
         let foundTagEnd = false;
@@ -75,7 +73,7 @@ function hasGridStructuralSignals(htmlString) {
 
         // Quote-aware attribute scan until unquoted '>'
         while (pos < len) {
-            while (pos < len && /\s/.test(html[pos])) pos++;
+            while (pos < len && HTML_WS_RE.test(html[pos])) pos++;
             if (pos >= len) break;
 
             if (html[pos] === '>') {
@@ -95,18 +93,18 @@ function hasGridStructuralSignals(htmlString) {
             }
 
             const nameStart = pos;
-            while (pos < len && !/[\s=/>"']/.test(html[pos])) pos++;
+            while (pos < len && !ATTR_NAME_STOP_RE.test(html[pos])) pos++;
             const attrName = html.slice(nameStart, pos);
             if (attrName.length === 0) {
                 pos++;
                 continue;
             }
 
-            while (pos < len && /\s/.test(html[pos])) pos++;
+            while (pos < len && HTML_WS_RE.test(html[pos])) pos++;
             let attrVal = '';
             if (pos < len && html[pos] === '=') {
                 pos++;
-                while (pos < len && /\s/.test(html[pos])) pos++;
+                while (pos < len && HTML_WS_RE.test(html[pos])) pos++;
                 if (pos < len && (html[pos] === '"' || html[pos] === "'")) {
                     const quote = html[pos++];
                     const valStart = pos;
@@ -117,7 +115,7 @@ function hasGridStructuralSignals(htmlString) {
                     if (pos < len && html[pos] === quote) pos++;
                 } else {
                     const valStart = pos;
-                    while (pos < len && !/[\s>]/.test(html[pos])) pos++;
+                    while (pos < len && !UNQUOTED_ATTR_STOP_RE.test(html[pos])) pos++;
                     attrVal = html.slice(valStart, pos);
                 }
             }
@@ -137,9 +135,9 @@ function hasGridStructuralSignals(htmlString) {
             return true;
         }
 
-        // Skip raw-text element bodies (<script>, <style>, <textarea>, <title>)
+        // Skip raw-text element bodies (<script>, <style>, <textarea>, <title>) using HTML ASCII whitespace boundaries
         if (RAW_TEXT_TAGS.has(tagName) && !isSelfClosing) {
-            const closeRe = new RegExp(`</${tagName}(?=[\\s/>])[^>]*>`, 'i');
+            const closeRe = new RegExp(`</${tagName}(?=[\\t\\n\\f\\r />])[^>]*>`, 'i');
             const closeMatch = closeRe.exec(html.slice(pos));
             if (!closeMatch) {
                 break;

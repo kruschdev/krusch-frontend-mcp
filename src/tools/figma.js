@@ -29,18 +29,33 @@ const COLOR_FN_SPACES = new Set([
 ]);
 const DIRECT_COLOR_SPACES = new Set(['lab', 'lch', 'oklab', 'oklch', 'hsl', 'hwb']);
 
+const DIMENSION_META_KEYS = new Set([
+    'description',
+    '$description',
+    'extensions',
+    '$extensions',
+    'attributes',
+    'type',
+    '$type',
+    'deprecated',
+]);
+
 function isPlainObject(v) {
     return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
 function isDimensionObject(v) {
-    return (
-        isPlainObject(v) &&
-        Object.hasOwn(v, 'value') &&
-        typeof v.unit === 'string' &&
-        (typeof v.value === 'number' || typeof v.value === 'string') &&
-        Object.keys(v).length === 2
-    );
+    if (!isPlainObject(v)) return false;
+    if (!Object.hasOwn(v, 'value') || !Object.hasOwn(v, 'unit')) return false;
+    if (typeof v.unit !== 'string') return false;
+    if (typeof v.value !== 'number' && typeof v.value !== 'string') return false;
+    if (typeof v.value === 'number' && !Number.isFinite(v.value)) return false;
+    for (const key of Object.keys(v)) {
+        if (key !== 'value' && key !== 'unit' && !DIMENSION_META_KEYS.has(key)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function isStructuredColorObject(v) {
@@ -83,7 +98,7 @@ function canonicalizeValue(root, maxDepth = MAX_DEPTH) {
     if (root === null || typeof root !== 'object') {
         return root;
     }
-    const rootClone = Array.isArray(root) ? new Array(root.length) : {};
+    const rootClone = Array.isArray(root) ? new Array(root.length) : Object.create(null);
     const stack = [{ src: root, dst: rootClone, depth: 1 }];
     while (stack.length > 0) {
         const { src, dst, depth } = stack.pop();
@@ -94,7 +109,7 @@ function canonicalizeValue(root, maxDepth = MAX_DEPTH) {
             for (let i = src.length - 1; i >= 0; i--) {
                 const item = src[i];
                 if (item !== null && typeof item === 'object') {
-                    const child = Array.isArray(item) ? new Array(item.length) : {};
+                    const child = Array.isArray(item) ? new Array(item.length) : Object.create(null);
                     dst[i] = child;
                     stack.push({ src: item, dst: child, depth: depth + 1 });
                 } else {
@@ -107,11 +122,21 @@ function canonicalizeValue(root, maxDepth = MAX_DEPTH) {
                 const val = src[key];
                 if (val === undefined) continue;
                 if (val !== null && typeof val === 'object') {
-                    const child = Array.isArray(val) ? new Array(val.length) : {};
-                    dst[key] = child;
+                    const child = Array.isArray(val) ? new Array(val.length) : Object.create(null);
+                    Object.defineProperty(dst, key, {
+                        value: child,
+                        enumerable: true,
+                        writable: true,
+                        configurable: true,
+                    });
                     stack.push({ src: val, dst: child, depth: depth + 1 });
                 } else {
-                    dst[key] = val;
+                    Object.defineProperty(dst, key, {
+                        value: val,
+                        enumerable: true,
+                        writable: true,
+                        configurable: true,
+                    });
                 }
             }
         }
@@ -266,6 +291,21 @@ function flattenTokensIterative(rootObj) {
     const rootEntries = Object.entries(rootObj);
     for (let i = rootEntries.length - 1; i >= 0; i--) {
         const [key, val] = rootEntries[i];
+        if (key === '$root') {
+            if (!isPlainObject(val)) continue;
+            stack.push({
+                key: '$root',
+                node: val,
+                rawSegments: ['$root'],
+                normalizedSegments: ['root'],
+                extraRawPaths: ['root'],
+                extraNormPaths: ['$root'],
+                inheritedType: rootType,
+                depth: 1,
+                isRootToken: true,
+            });
+            continue;
+        }
         if (key.startsWith('$')) continue;
         if (!isPlainObject(val)) continue;
         stack.push({
@@ -403,8 +443,7 @@ function serializeCssString(raw) {
 
 function hasUnsafeCssSyntax(val) {
     let quote = null;
-    let parenDepth = 0;
-    let bracketDepth = 0;
+    const stack = [];
 
     for (let i = 0; i < val.length; i++) {
         const ch = val[i];
@@ -421,20 +460,16 @@ function hasUnsafeCssSyntax(val) {
         }
         if (ch === '"' || ch === "'") {
             quote = ch;
-        } else if (ch === '(') {
-            parenDepth++;
+        } else if (ch === '(' || ch === '[') {
+            stack.push(ch);
         } else if (ch === ')') {
-            if (parenDepth === 0) return true;
-            parenDepth--;
-        } else if (ch === '[') {
-            bracketDepth++;
+            if (stack.length === 0 || stack.pop() !== '(') return true;
         } else if (ch === ']') {
-            if (bracketDepth === 0) return true;
-            bracketDepth--;
+            if (stack.length === 0 || stack.pop() !== '[') return true;
         }
     }
 
-    return quote !== null || parenDepth !== 0 || bracketDepth !== 0;
+    return quote !== null || stack.length !== 0;
 }
 
 function assertSafeCssValue(val, varName) {
@@ -485,17 +520,27 @@ function formatColorValue(color) {
     if (isStructuredColorObject(color)) {
         return serializeStructuredColor(color);
     }
-    return String(color).trim();
+    if (typeof color === 'string') {
+        return color.trim();
+    }
+    throw new Error('Invalid color token value: expected a CSS color string or structured color object');
 }
 
 function formatDimensionValue(val) {
     if (isDimensionObject(val)) {
         return `${val.value}${val.unit}`;
     }
-    if (typeof val === 'number') {
+    if (typeof val === 'number' && Number.isFinite(val)) {
         return val === 0 ? '0' : `${val}px`;
     }
-    return String(val).trim();
+    if (typeof val === 'string') {
+        return val.trim();
+    }
+    throw new Error('Invalid dimension token value: expected a number, string, or { value, unit } object');
+}
+
+function isPresentValue(val) {
+    return val !== undefined && val !== null && !(typeof val === 'string' && val.trim() === '');
 }
 
 function serializeSingleShadow(shadowEntry) {
@@ -505,10 +550,14 @@ function serializeSingleShadow(shadowEntry) {
     if (!isPlainObject(shadowEntry)) {
         throw new Error('Invalid boxShadow token entry: expected an object or token alias');
     }
+    if (shadowEntry.type !== undefined && shadowEntry.type !== null && typeof shadowEntry.type !== 'string') {
+        throw new Error('Invalid boxShadow type value: expected a string');
+    }
+    const shadowType = typeof shadowEntry.type === 'string' ? shadowEntry.type.toLowerCase() : '';
     const isInset =
         shadowEntry.inset === true ||
-        String(shadowEntry.type || '').toLowerCase() === 'innershadow' ||
-        String(shadowEntry.type || '').toLowerCase() === 'inset';
+        shadowType === 'innershadow' ||
+        shadowType === 'inset';
 
     const x = shadowEntry.offsetX ?? shadowEntry.x ?? '0';
     const y = shadowEntry.offsetY ?? shadowEntry.y ?? '0';
@@ -521,12 +570,12 @@ function serializeSingleShadow(shadowEntry) {
     parts.push(formatDimensionValue(x));
     parts.push(formatDimensionValue(y));
 
-    if (blur !== undefined && blur !== null && String(blur).trim() !== '') {
+    if (isPresentValue(blur)) {
         parts.push(formatDimensionValue(blur));
-        if (spread !== undefined && spread !== null && String(spread).trim() !== '') {
+        if (isPresentValue(spread)) {
             parts.push(formatDimensionValue(spread));
         }
-    } else if (spread !== undefined && spread !== null && String(spread).trim() !== '') {
+    } else if (isPresentValue(spread)) {
         parts.push('0');
         parts.push(formatDimensionValue(spread));
     }
@@ -545,11 +594,17 @@ function serializeBorder(borderObj) {
         throw new Error('Invalid border token value: expected an object');
     }
     const parts = [];
-    if (borderObj.width !== undefined && borderObj.width !== null && String(borderObj.width).trim() !== '') {
+    if (isPresentValue(borderObj.width)) {
         parts.push(formatDimensionValue(borderObj.width));
     }
-    if (borderObj.style !== undefined && borderObj.style !== null && String(borderObj.style).trim() !== '') {
-        parts.push(String(borderObj.style).trim());
+    if (borderObj.style !== undefined && borderObj.style !== null) {
+        if (typeof borderObj.style !== 'string') {
+            throw new Error('Invalid border style value: expected a string');
+        }
+        const trimmedStyle = borderObj.style.trim();
+        if (trimmedStyle !== '') {
+            parts.push(trimmedStyle);
+        }
     }
     if (borderObj.color !== undefined && borderObj.color !== null) {
         const formattedColor = formatColorValue(borderObj.color);
@@ -572,7 +627,10 @@ function formatGradientPosition(pos) {
     if (isDimensionObject(pos)) {
         return `${pos.value}${pos.unit}`;
     }
-    return String(pos).trim();
+    if (typeof pos === 'string') {
+        return pos.trim();
+    }
+    throw new Error('Invalid gradient stop position: expected a number, string, or { value, unit } object');
 }
 
 function serializeGradient(stops) {
@@ -644,7 +702,9 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
 
     // Gradient stop array
     if (lowerType === 'gradient' && Array.isArray(val)) {
-        return singleEntry(serializeGradient(val));
+        const result = singleEntry(serializeGradient(val));
+        result.entries[0].gradientStops = val;
+        return result;
     }
 
     // W3C DTCG dimension object { value: number|string, unit: string }
@@ -654,7 +714,12 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
 
     // Cubic bezier array
     if (lowerType === 'cubicbezier' && Array.isArray(val) && val.length === 4) {
-        return singleEntry(`cubic-bezier(${val.join(', ')})`);
+        const formatted = val.map((item) => {
+            if (typeof item === 'number' && Number.isFinite(item)) return String(item);
+            if (typeof item === 'string') return item.trim();
+            throw new Error('Invalid cubicBezier control point: expected a finite number or alias string');
+        });
+        return singleEntry(`cubic-bezier(${formatted.join(', ')})`);
     }
 
     // Plain-object composite or array containing objects/nested arrays: iteratively expand sub-properties
@@ -697,14 +762,18 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
 
             const rawSegments = [...token.segments, ...item.subRawSegments];
             const normalizedSegments = [...token.normalizedSegments, ...item.subNormSegments];
+            const subRawSuffix = item.subRawSegments.join('.');
+            const subNormSuffix = item.subNormSegments.join('.');
+            const entryExtraRawPaths = (token.extraRawPaths || []).map((p) => `${p}.${subRawSuffix}`);
+            const entryExtraNormPaths = (token.extraNormPaths || []).map((p) => `${p}.${subNormSuffix}`);
 
             if (isDimensionObject(item.val)) {
                 entries.push({
                     varName: normalizedSegments.join('-'),
                     rawPath: rawSegments.join('.'),
                     normalizedPath: normalizedSegments.join('.'),
-                    extraRawPaths: [],
-                    extraNormPaths: [],
+                    extraRawPaths: entryExtraRawPaths,
+                    extraNormPaths: entryExtraNormPaths,
                     subRawSegments: item.subRawSegments,
                     subNormSegments: item.subNormSegments,
                     rawValue: `${item.val.value}${item.val.unit}`,
@@ -718,8 +787,8 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
                     varName: normalizedSegments.join('-'),
                     rawPath: rawSegments.join('.'),
                     normalizedPath: normalizedSegments.join('.'),
-                    extraRawPaths: [],
-                    extraNormPaths: [],
+                    extraRawPaths: entryExtraRawPaths,
+                    extraNormPaths: entryExtraNormPaths,
                     subRawSegments: item.subRawSegments,
                     subNormSegments: item.subNormSegments,
                     rawValue: serializeStructuredColor(item.val),
@@ -761,8 +830,8 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
                     varName: normalizedSegments.join('-'),
                     rawPath: rawSegments.join('.'),
                     normalizedPath: normalizedSegments.join('.'),
-                    extraRawPaths: [],
-                    extraNormPaths: [],
+                    extraRawPaths: entryExtraRawPaths,
+                    extraNormPaths: entryExtraNormPaths,
                     subRawSegments: item.subRawSegments,
                     subNormSegments: item.subNormSegments,
                     rawValue: item.val.map(String).join(', '),
@@ -775,8 +844,8 @@ function expandTokenToCssEntries(token, remainingBudget = MAX_TOKENS) {
                 varName: normalizedSegments.join('-'),
                 rawPath: rawSegments.join('.'),
                 normalizedPath: normalizedSegments.join('.'),
-                extraRawPaths: [],
-                extraNormPaths: [],
+                extraRawPaths: entryExtraRawPaths,
+                extraNormPaths: entryExtraNormPaths,
                 subRawSegments: item.subRawSegments,
                 subNormSegments: item.subNormSegments,
                 rawValue: String(item.val),
@@ -1025,13 +1094,15 @@ export function generateCssVariables(tokensJsonStr) {
             for (const subEntry of resolvedExpansion.entries) {
                 const rawSegments = [...token.segments, ...subEntry.subRawSegments];
                 const normalizedSegments = [...token.normalizedSegments, ...subEntry.subNormSegments];
+                const subRawSuffix = subEntry.subRawSegments.join('.');
+                const subNormSuffix = subEntry.subNormSegments.join('.');
                 const targetSubPath = [...immediateTarget.segments, ...subEntry.subRawSegments].join('.');
                 registerEntry({
                     varName: normalizedSegments.join('-'),
                     rawPath: rawSegments.join('.'),
                     normalizedPath: normalizedSegments.join('.'),
-                    extraRawPaths: [],
-                    extraNormPaths: [],
+                    extraRawPaths: (token.extraRawPaths || []).map((p) => `${p}.${subRawSuffix}`),
+                    extraNormPaths: (token.extraNormPaths || []).map((p) => `${p}.${subNormSuffix}`),
                     subRawSegments: subEntry.subRawSegments,
                     subNormSegments: subEntry.subNormSegments,
                     rawValue: `{${targetSubPath}}`,
@@ -1049,6 +1120,33 @@ export function generateCssVariables(tokensJsonStr) {
 
     validateAliasGraph(expandedEntries, rawPathToVar, normPathToVar);
 
+    const entryByVarName = new Map();
+    for (const entry of expandedEntries) {
+        entryByVarName.set(entry.varName, entry);
+    }
+
+    const UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+    const resolveTerminalEntry = (startVarName) => {
+        let current = entryByVarName.get(startVarName);
+        const seen = new Set();
+        while (current && !seen.has(current.varName)) {
+            seen.add(current.varName);
+            const whole = WHOLE_ALIAS_RE.exec(current.rawValue.trim());
+            if (!whole) break;
+            const nextVar = lookupPathMap(whole[1], rawPathToVar, normPathToVar);
+            if (!nextVar) break;
+            current = entryByVarName.get(nextVar);
+        }
+        return current || null;
+    };
+
+    const resolveInlineAliases = (str) =>
+        str.replace(ALIAS_TOKEN_RE, (_match, ref) => {
+            const targetVar = resolveAliasTarget(ref, rawPathToVar, normPathToVar);
+            return `var(--${targetVar})`;
+        });
+
     const cssVars = [];
     for (const entry of expandedEntries) {
         let finalValue;
@@ -1060,11 +1158,34 @@ export function generateCssVariables(tokensJsonStr) {
             } else {
                 finalValue = serializeCssString(entry.rawValue);
             }
+        } else if (Array.isArray(entry.gradientStops)) {
+            finalValue = entry.gradientStops
+                .map((stop) => {
+                    if (typeof stop === 'string') {
+                        return resolveInlineAliases(stop.trim());
+                    }
+                    const colorStr = resolveInlineAliases(formatColorValue(stop.color));
+                    let posStr = '';
+                    if (typeof stop.position === 'string' && WHOLE_ALIAS_RE.test(stop.position.trim())) {
+                        const posRef = WHOLE_ALIAS_RE.exec(stop.position.trim())[1];
+                        const targetVar = resolveAliasTarget(posRef, rawPathToVar, normPathToVar);
+                        const terminal = resolveTerminalEntry(targetVar);
+                        const isUnitlessNumeric =
+                            terminal &&
+                            !isStringType(terminal.type) &&
+                            UNITLESS_NUMBER_RE.test(terminal.rawValue.trim());
+                        posStr = isUnitlessNumeric
+                            ? `calc(var(--${targetVar}) * 100%)`
+                            : `var(--${targetVar})`;
+                    } else {
+                        posStr = resolveInlineAliases(formatGradientPosition(stop.position));
+                    }
+                    return posStr ? `${colorStr} ${posStr}` : colorStr;
+                })
+                .join(', ');
+            assertSafeCssValue(finalValue, entry.varName);
         } else {
-            finalValue = entry.rawValue.replace(ALIAS_TOKEN_RE, (_match, ref) => {
-                const targetVar = resolveAliasTarget(ref, rawPathToVar, normPathToVar);
-                return `var(--${targetVar})`;
-            });
+            finalValue = resolveInlineAliases(entry.rawValue);
             assertSafeCssValue(finalValue, entry.varName);
         }
         cssVars.push(`  --${entry.varName}: ${finalValue};`);

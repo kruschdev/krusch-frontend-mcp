@@ -395,15 +395,19 @@ for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
 }
 
 const PROGRESSIVE_CSS_RE =
-    /\b(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|cqi|cqb|cqw|cqh)\b/i;
+    /(?:^|[^a-zA-Z0-9_-])(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|\d+(?:dvh|svh|lvh|dvw|svw|lvw|cqi|cqb|cqw|cqh|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b/i;
 
-function isSingleVarExpression(parts) {
-    return parts.length === 1 && /^var\s*\([\s\S]*\)$/i.test(parts[0]);
+function isProgressiveCssValue(rawValue) {
+    return PROGRESSIVE_CSS_RE.test(String(rawValue || ''));
+}
+
+function hasTopLevelVar(parts) {
+    return parts.some((part) => /(?:^|[^a-zA-Z0-9_-])var\s*\(/i.test(part));
 }
 
 /**
  * Expands CSS shorthand properties (margin, padding, inset, overflow) into their directional/axis components.
- * Single `var(...)` shorthands and `flex` shorthands are kept unexpanded to preserve runtime semantics.
+ * Shorthands containing `var(...)`, progressive values, and `flex` shorthands are kept unexpanded to preserve runtime semantics.
  * @param {string} property
  * @param {string} rawValue
  * @returns {{ expanded: Array<{property: string, rawValue: string, lookupValue: string}>, fromShorthand: string | null, unexpandedShorthand: boolean }}
@@ -421,7 +425,7 @@ function expandShorthand(property, rawValue) {
 
     if (property === 'margin' || property === 'padding' || property === 'inset') {
         const parts = splitTopLevelCssValues(rawValue.trim());
-        if (isSingleVarExpression(parts)) {
+        if (hasTopLevelVar(parts) || isProgressiveCssValue(rawValue)) {
             return {
                 expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
                 fromShorthand: null,
@@ -466,7 +470,7 @@ function expandShorthand(property, rawValue) {
 
     if (property === 'overflow') {
         const parts = splitTopLevelCssValues(rawValue.trim());
-        if (isSingleVarExpression(parts)) {
+        if (hasTopLevelVar(parts) || isProgressiveCssValue(rawValue)) {
             return {
                 expanded: [{ property, rawValue, lookupValue: normalizedLookup }],
                 fromShorthand: null,
@@ -542,6 +546,7 @@ export function cssToTailwind(cssString) {
 
     const declarations = [];
     const preservedNodes = [];
+    let sourceOrder = 0;
 
     try {
         const root = postcss.parse(`* { ${cssString} }`);
@@ -559,43 +564,92 @@ export function cssToTailwind(cssString) {
             const rawVal = typeof decl.value === 'string' ? decl.value : '';
             const important = Boolean(decl.important);
             if (!isCustomProp && rawVal.trim().length === 0) return;
-            declarations.push({ property: prop, rawValue: rawVal, important });
+            declarations.push({ property: prop, rawValue: rawVal, important, sourceOrder: sourceOrder++ });
         };
 
         for (const node of children) {
             if (node.type === 'decl') {
                 collectDecl(node);
             } else if (node.type === 'rule') {
-                preservedNodes.push(node.toString().trim());
+                preservedNodes.push({
+                    css: node.toString().trim(),
+                    lastOrder: sourceOrder++,
+                    subOrder: 0,
+                });
             } else if (node.type === 'atrule') {
                 let text = node.toString().trim();
                 if (!node.nodes && !text.endsWith(';')) {
                     text += ';';
                 }
-                preservedNodes.push(text);
+                preservedNodes.push({
+                    css: text,
+                    lastOrder: sourceOrder++,
+                    subOrder: 0,
+                });
             }
         }
     } catch {
         return { tailwind_classes: '', unmapped_css: [cssString] };
     }
 
-    // Resolve CSS cascade precedence per atomic property (including shorthand <-> longhand & !important).
+    // Resolve CSS cascade precedence per atomic property (including shorthand <-> longhand, !important, and progressive fallbacks).
     const winning = new Map();
-    let orderCounter = 0;
+    const familyDecls = new Map();
+    const progressiveFamilies = new Set();
+
+    const getFamilyList = (family) => {
+        let list = familyDecls.get(family);
+        if (!list) {
+            list = [];
+            familyDecls.set(family, list);
+        }
+        return list;
+    };
+
+    const isBlockedByImportantFamily = (family, decImportant) => {
+        if (decImportant) return false;
+        const existingShorthand = winning.get(family);
+        if (existingShorthand && existingShorthand.important) {
+            return true;
+        }
+        const longhands = SHORTHAND_LONGHAND_MAP[family] || [];
+        return longhands.length > 0 && longhands.every((lh) => {
+            const entry = winning.get(lh);
+            return Boolean(entry && entry.important);
+        });
+    };
+
+    const clearFamilyFromWinning = (family) => {
+        winning.delete(family);
+        for (const lh of SHORTHAND_LONGHAND_MAP[family] || []) {
+            winning.delete(lh);
+        }
+    };
 
     const upsertWinning = (item, decImportant, declOrder, subOrder, fromShorthand, unexpandedShorthand) => {
         const existing = winning.get(item.property);
+        const itemIsProgressive = isProgressiveCssValue(item.rawValue);
+
         if (existing && existing.important && !decImportant) {
+            // Preserve a non-important declaration after a progressive !important declaration
+            // so browsers rejecting the progressive value still fall back cleanly.
+            if (isProgressiveCssValue(existing.rawValue)) {
+                existing.fallbacks = [
+                    ...(existing.fallbacks || []),
+                    {
+                        property: item.property,
+                        rawValue: item.rawValue,
+                        important: decImportant,
+                        lastOrder: declOrder,
+                        subOrder,
+                    },
+                ];
+            }
             return;
         }
 
         let fallbacks = [];
-        if (
-            existing &&
-            existing.important === decImportant &&
-            !lookupTailwindClass(item.property, item.lookupValue) &&
-            PROGRESSIVE_CSS_RE.test(item.lookupValue)
-        ) {
+        if (existing && itemIsProgressive) {
             fallbacks = [
                 ...(existing.fallbacks || []),
                 {
@@ -623,8 +677,42 @@ export function cssToTailwind(cssString) {
     };
 
     for (const dec of declarations) {
+        const declOrder = dec.sourceOrder;
+        const decIsProgressive = isProgressiveCssValue(dec.rawValue);
+        const isShorthandProp = Object.hasOwn(SHORTHAND_LONGHAND_MAP, dec.property);
+        const family = isShorthandProp ? dec.property : (LONGHAND_TO_SHORTHAND[dec.property] || null);
+
+        if (family && progressiveFamilies.has(family)) {
+            const list = getFamilyList(family);
+            if (isShorthandProp && !decIsProgressive) {
+                const hasBlockingImportant = !dec.important && list.some((entry) => entry.important);
+                if (!hasBlockingImportant) {
+                    progressiveFamilies.delete(family);
+                    familyDecls.set(family, []);
+                    clearFamilyFromWinning(family);
+                    // Fall through to process this overriding non-progressive shorthand normally.
+                } else {
+                    list.push(dec);
+                    continue;
+                }
+            } else {
+                list.push(dec);
+                continue;
+            }
+        }
+
+        if (isShorthandProp && decIsProgressive) {
+            if (isBlockedByImportantFamily(dec.property, dec.important)) {
+                continue;
+            }
+            progressiveFamilies.add(dec.property);
+            const list = getFamilyList(dec.property);
+            list.push(dec);
+            clearFamilyFromWinning(dec.property);
+            continue;
+        }
+
         const { expanded, fromShorthand, unexpandedShorthand } = expandShorthand(dec.property, dec.rawValue);
-        const declOrder = orderCounter++;
 
         if (unexpandedShorthand) {
             const existingShorthand = winning.get(dec.property);
@@ -639,6 +727,11 @@ export function cssToTailwind(cssString) {
                 }
             }
             upsertWinning(expanded[0], dec.important, declOrder, 0, null, true);
+            if (family) {
+                const kept = getFamilyList(family).filter((entry) => entry.important && !dec.important);
+                kept.push(dec);
+                familyDecls.set(family, kept);
+            }
             continue;
         }
 
@@ -658,8 +751,35 @@ export function cssToTailwind(cssString) {
             }
         }
 
+        const wasBlockedLonghand =
+            !fromShorthand &&
+            winning.has(dec.property) &&
+            winning.get(dec.property).important &&
+            !dec.important;
+
         for (let idx = 0; idx < expanded.length; idx++) {
             upsertWinning(expanded[idx], dec.important, declOrder, idx, fromShorthand, false);
+        }
+
+        if (family) {
+            if (fromShorthand) {
+                const kept = getFamilyList(family).filter((entry) => entry.important && !dec.important);
+                if (!isBlockedByImportantFamily(family, dec.important) || dec.important) {
+                    kept.push(dec);
+                }
+                familyDecls.set(family, kept);
+            } else if (!wasBlockedLonghand) {
+                const currentList = getFamilyList(family);
+                const nextList = decIsProgressive
+                    ? [...currentList, dec]
+                    : [
+                        ...currentList.filter(
+                            (entry) => entry.property !== dec.property || (entry.important && !dec.important)
+                        ),
+                        dec,
+                    ];
+                familyDecls.set(family, nextList);
+            }
         }
     }
 
@@ -744,7 +864,8 @@ export function cssToTailwind(cssString) {
     const uniqueClasses = new Set();
 
     for (const item of emitted) {
-        const forcedUnmapped = forceUnmappedProps.has(item.property);
+        const hasFallbackChain = Boolean(item.fallbacks && item.fallbacks.length > 0);
+        const forcedUnmapped = forceUnmappedProps.has(item.property) || hasFallbackChain;
         const matchedClass = forcedUnmapped ? undefined : lookupTailwindClass(item.property, item.lookupValue);
         if (matchedClass) {
             if (!uniqueClasses.has(matchedClass)) {
@@ -767,15 +888,21 @@ export function cssToTailwind(cssString) {
         }
     }
 
-    unmappedDecls.sort((a, b) => (a.lastOrder - b.lastOrder) || (a.subOrder - b.subOrder));
-
-    const unmapped = unmappedDecls.map((d) => d.css);
-    for (const block of preservedNodes) {
-        unmapped.push(block);
+    for (const family of progressiveFamilies) {
+        for (const dec of familyDecls.get(family) || []) {
+            unmappedDecls.push({
+                css: formatUnmappedDecl(dec.property, dec.rawValue, dec.important),
+                lastOrder: dec.sourceOrder,
+                subOrder: 0,
+            });
+        }
     }
+
+    const combinedUnmapped = [...unmappedDecls, ...preservedNodes];
+    combinedUnmapped.sort((a, b) => (a.lastOrder - b.lastOrder) || (a.subOrder - b.subOrder));
 
     return {
         tailwind_classes: classes.join(' '),
-        unmapped_css: unmapped,
+        unmapped_css: combinedUnmapped.map((d) => d.css),
     };
 }

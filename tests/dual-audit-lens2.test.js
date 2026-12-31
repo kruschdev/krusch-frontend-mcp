@@ -994,3 +994,443 @@ test('R02 layout: quote-aware HTML scanner handles > in attrs, skips raw-text bo
     const acronymCamel = buildDeterministicLayoutAnalysis('<div class="HTMLTable"></div>');
     assert.ok(acronymCamel.includes('CSS Grid'));
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. R03 Lens 2 Regression Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('R03 figma #1: document-level $root emits --root, registers $root/root aliases, detects sibling root collision, and ingests cleanly', async (t) => {
+    const tokens = {
+        $type: 'color',
+        $root: { $value: '#112233' },
+        aliasDollar: { $value: '{$root}' },
+        aliasPlain: { $value: '{root}' },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    const parsed = postcss.parse(css);
+    assert.strictEqual(parsed.nodes.length, 1);
+    assert.ok(css.includes('--root: #112233;'));
+    assert.ok(css.includes('--alias-dollar: var(--root);'));
+    assert.ok(css.includes('--alias-plain: var(--root);'));
+
+    const colliding = JSON.stringify({
+        $root: { $value: '#111111', $type: 'color' },
+        root: { $value: '#222222', $type: 'color' },
+    });
+    assert.throws(() => generateCssVariables(colliding), /collision/i);
+    await assert.rejects(() => ingestFigmaTokens(colliding), /collision/i);
+
+    const calls = [];
+    t.mock.method(figmaDeps, 'getEmbedding', async () => new Float32Array([0.2, 0.8]));
+    t.mock.method(figmaDeps, 'isZeroVector', () => false);
+    t.mock.method(figmaDeps, 'upsertRagItem', async (_type, content, metadata, _vec, matchField) => {
+        calls.push({ content, metadata, matchField });
+        return { id: calls.length, action: 'inserted' };
+    });
+
+    const ingested = await ingestFigmaTokens(JSON.stringify({ $root: { $value: '#112233', $type: 'color' } }));
+    assert.deepStrictEqual(ingested, { status: 'success', ingested: 1, unchanged: 0, updated: 0 });
+    assert.strictEqual(calls[0].metadata.name, 'root');
+    assert.strictEqual(calls[0].metadata.path, '$root');
+    assert.ok(calls[0].content.includes('Design Token: root.'));
+});
+
+test('R03 figma #2: canonicalizeValue preserves own __proto__ properties safely in content and metadata', async (t) => {
+    const store = new Map();
+    const calls = [];
+
+    t.mock.method(figmaDeps, 'getEmbedding', async () => new Float32Array([0.5, 0.5]));
+    t.mock.method(figmaDeps, 'isZeroVector', () => false);
+    t.mock.method(figmaDeps, 'upsertRagItem', async (_type, content, metadata, _vec, matchField) => {
+        calls.push({ content, metadata });
+        const key = metadata[matchField];
+        const serialized = JSON.stringify({ content, metadata });
+        if (store.get(key) === serialized) {
+            return { id: 1, action: 'unchanged' };
+        }
+        store.set(key, serialized);
+        return { id: 1, action: 'inserted' };
+    });
+
+    const rawJsonA = '{"obj":{"$type":"custom","$value":{"b":1,"__proto__":{"polluted":true},"a":2}}}';
+    const rawJsonB = '{"obj":{"$type":"custom","$value":{"a":2,"b":1,"__proto__":{"polluted":true}}}}';
+
+    const first = await ingestFigmaTokens(rawJsonA);
+    const second = await ingestFigmaTokens(rawJsonB);
+
+    assert.deepStrictEqual(first, { status: 'success', ingested: 1, unchanged: 0, updated: 0 });
+    assert.deepStrictEqual(second, { status: 'success', ingested: 0, unchanged: 1, updated: 0 });
+    assert.strictEqual(Object.prototype.polluted, undefined);
+    assert.strictEqual(Object.getPrototypeOf(calls[0].metadata.value), null);
+    assert.strictEqual(Object.hasOwn(calls[0].metadata.value, '__proto__'), true);
+    assert.strictEqual(calls[0].metadata.value['__proto__'].polluted, true);
+    assert.ok(calls[0].content.includes('"__proto__":{"polluted":true}'));
+    assert.strictEqual(calls[0].content, calls[1].content);
+    assert.strictEqual(JSON.stringify(calls[0].metadata), JSON.stringify(calls[1].metadata));
+});
+
+test('R03 figma #3: isDimensionObject accepts metadata keys and formatters reject unformatted objects (never [object Object])', () => {
+    const valid = {
+        space: {
+            base: {
+                $type: 'dimension',
+                $value: {
+                    value: 16,
+                    unit: 'px',
+                    description: 'Base spacing',
+                    $extensions: { studio: { scale: 1 } },
+                    deprecated: false,
+                },
+            },
+        },
+        shadow: {
+            card: {
+                $type: 'shadow',
+                $value: {
+                    offsetX: { value: 0, unit: 'px', $description: 'x' },
+                    offsetY: { value: 4, unit: 'px', attributes: { axis: 'y' } },
+                    blur: { value: 12, unit: 'px', type: 'dimension' },
+                    color: '#000',
+                },
+            },
+        },
+        border: {
+            thin: {
+                $type: 'border',
+                $value: {
+                    width: { value: 1, unit: 'px', $type: 'dimension' },
+                    style: 'solid',
+                    color: '#333',
+                },
+            },
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(valid));
+    postcss.parse(css);
+    assert.ok(css.includes('--space-base: 16px;'));
+    assert.ok(css.includes('--shadow-card: 0px 4px 12px #000;'));
+    assert.ok(css.includes('--border-thin: 1px solid #333;'));
+    assert.strictEqual(css.includes('[object Object]'), false);
+
+    // Reject unformatted objects across dimension, border, shadow, gradient, and cubicBezier
+    const badPayloads = [
+        { s: { $type: 'shadow', $value: { offsetX: { nope: 1 }, offsetY: '2px', color: '#000' } } },
+        { s: { $type: 'shadow', $value: { offsetX: '0px', offsetY: '2px', blur: { nope: 1 }, color: '#000' } } },
+        { s: { $type: 'shadow', $value: { offsetX: '0px', offsetY: '2px', color: { nope: 1 } } } },
+        { b: { $type: 'border', $value: { width: { nope: 1 }, style: 'solid', color: '#000' } } },
+        { b: { $type: 'border', $value: { width: '1px', style: { dashArray: [2, 2] }, color: '#000' } } },
+        { b: { $type: 'border', $value: { width: '1px', style: 'solid', color: { nope: 1 } } } },
+        { g: { $type: 'gradient', $value: [{ color: '#000', position: { nope: 1 } }] } },
+        { g: { $type: 'gradient', $value: [{ color: { nope: 1 }, position: 0 }] } },
+        { e: { $type: 'cubicBezier', $value: [0.1, { nope: 1 }, 0.2, 1] } },
+    ];
+    for (const payload of badPayloads) {
+        assert.throws(() => generateCssVariables(JSON.stringify(payload)), /Invalid/i);
+    }
+});
+
+test('R03 figma #4: gradient stop position aliases emit calc(var(...) * 100%) for numeric/unitless targets and var(...) for % targets', () => {
+    const tokens = {
+        stops: {
+            start: { $type: 'number', $value: 0 },
+            quarter: { $type: 'number', $value: '0.25' },
+            mid: { $type: 'number', $value: 0.5 },
+            midAlias: { $type: 'number', $value: '{stops.mid}' },
+            threeQuarter: { $type: 'dimension', $value: { value: 75, unit: '%' } },
+            end: { $type: 'dimension', $value: '100%' },
+        },
+        grad: {
+            hero: {
+                $type: 'gradient',
+                $value: [
+                    { color: '#000', position: '{stops.start}' },
+                    { color: '#111', position: '{stops.quarter}' },
+                    { color: '#555', position: '{stops.midAlias}' },
+                    { color: '#aaa', position: '{stops.threeQuarter}' },
+                    { color: '#fff', position: '{stops.end}' },
+                ],
+            },
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+    assert.ok(
+        css.includes(
+            '--grad-hero: #000 calc(var(--stops-start) * 100%), #111 calc(var(--stops-quarter) * 100%), #555 calc(var(--stops-mid-alias) * 100%), #aaa var(--stops-three-quarter), #fff var(--stops-end);'
+        )
+    );
+});
+
+test('R03 figma #5: quote-aware delimiter stack rejects crossed delimiters like ([)] while allowing quoted delimiters', () => {
+    for (const bad of ['([)]', '[(])', 'calc([1px)]', 'foo(bar[baz)]']) {
+        assert.throws(
+            () => generateCssVariables(JSON.stringify({ x: { $value: bad, $type: 'other' } })),
+            /Unsafe CSS value/i
+        );
+    }
+
+    const okCss = generateCssVariables(
+        JSON.stringify({
+            safeQuoted: { $value: 'attr(data-x "[)")', $type: 'other' },
+            safeNested: { $value: 'calc((1rem + 2px))', $type: 'dimension' },
+        })
+    );
+    postcss.parse(okCss);
+    assert.ok(okCss.includes('--safe-quoted: attr(data-x "[)");'));
+    assert.ok(okCss.includes('--safe-nested: calc((1rem + 2px));'));
+});
+
+test('R03 figma #8: expanded $root composite subproperty aliases work directly and through whole-composite alias forwarding', () => {
+    const tokens = {
+        $root: {
+            $type: 'typography',
+            $value: {
+                fontSize: { value: 14, unit: 'px' },
+            },
+        },
+        type: {
+            $root: {
+                $type: 'typography',
+                $value: {
+                    fontFamily: 'Inter',
+                    fontSize: { value: 16, unit: 'px' },
+                },
+            },
+        },
+        forwarded: {
+            $root: {
+                $type: 'typography',
+                $value: '{type.$root}',
+            },
+        },
+        directSub: { $type: 'dimension', $value: '{type.$root.fontSize}' },
+        forwardedSub: { $type: 'dimension', $value: '{forwarded.$root.fontSize}' },
+        docRootDollarSub: { $type: 'dimension', $value: '{$root.fontSize}' },
+        docRootPlainSub: { $type: 'dimension', $value: '{root.fontSize}' },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+    assert.ok(css.includes('--root-font-size: 14px;'));
+    assert.ok(css.includes('--type-font-size: 16px;'));
+    assert.ok(css.includes('--forwarded-font-size: var(--type-font-size);'));
+    assert.ok(css.includes('--direct-sub: var(--type-font-size);'));
+    assert.ok(css.includes('--forwarded-sub: var(--forwarded-font-size);'));
+    assert.ok(css.includes('--doc-root-dollar-sub: var(--root-font-size);'));
+    assert.ok(css.includes('--doc-root-plain-sub: var(--root-font-size);'));
+});
+
+test('R03 tailwind #9: any top-level var() inside a shorthand keeps shorthand unexpanded and preserves interacting longhands', () => {
+    const padVar = cssToTailwind('padding: var(--y) 1rem; padding-left: 0;');
+    assert.strictEqual(padVar.tailwind_classes, '');
+    assert.deepStrictEqual(padVar.unmapped_css, ['padding: var(--y) 1rem;', 'padding-left: 0;']);
+
+    const marginVar = cssToTailwind('margin: 0 var(--x, 1rem 2rem); margin-top: 1rem;');
+    assert.strictEqual(marginVar.tailwind_classes, '');
+    assert.deepStrictEqual(marginVar.unmapped_css, [
+        'margin: 0 var(--x, 1rem 2rem);',
+        'margin-top: 1rem;',
+    ]);
+
+    const insetVar = cssToTailwind('inset: 0 var(--inset-x); left: 0;');
+    assert.strictEqual(insetVar.tailwind_classes, '');
+    assert.deepStrictEqual(insetVar.unmapped_css, ['inset: 0 var(--inset-x);', 'left: 0;']);
+
+    const overflowVar = cssToTailwind('overflow: hidden var(--ov-y); overflow-x: auto;');
+    assert.strictEqual(overflowVar.tailwind_classes, '');
+    assert.deepStrictEqual(overflowVar.unmapped_css, [
+        'overflow: hidden var(--ov-y);',
+        'overflow-x: auto;',
+    ]);
+});
+
+test('R03 tailwind #10: unified source order across preserved rules, at-rules, and surviving unmapped declarations', () => {
+    const interleaved = cssToTailwind(
+        '@layer base; color: red; &:hover { color: blue; } background: black; @media (min-width: 768px) { color: green; }'
+    );
+    assert.strictEqual(interleaved.tailwind_classes, '');
+    assert.deepStrictEqual(interleaved.unmapped_css, [
+        '@layer base;',
+        'color: red;',
+        '&:hover { color: blue; }',
+        'background: black;',
+        '@media (min-width: 768px) { color: green; }',
+    ]);
+    postcss.parse(interleaved.unmapped_css.join('\n'));
+
+    const overwrittenAfterMedia = cssToTailwind(
+        'color: red; @media (min-width: 768px) { color: blue; } color: green;'
+    );
+    assert.deepStrictEqual(overwrittenAfterMedia.unmapped_css, [
+        '@media (min-width: 768px) { color: blue; }',
+        'color: green;',
+    ]);
+});
+
+test('R03 tailwind #11 & #12: progressive fallbacks across mapped winners, !important escalations, and shorthand families', () => {
+    // Mapped progressive winner must still retain fallback chain (not drop 100vh for h-dvh)
+    const mappedProgressive = cssToTailwind('height: 100vh; height: 100dvh;');
+    assert.strictEqual(mappedProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(mappedProgressive.unmapped_css, ['height: 100vh;', 'height: 100dvh;']);
+
+    // Standalone progressive value without fallback still maps normally
+    const soloProgressive = cssToTailwind('height: 100dvh;');
+    assert.strictEqual(soloProgressive.tailwind_classes, 'h-dvh');
+    assert.deepStrictEqual(soloProgressive.unmapped_css, []);
+
+    // !important escalation on progressive value keeps non-important fallback
+    const importantEscalation = cssToTailwind('height: 100vh; height: 100dvh !important;');
+    assert.strictEqual(importantEscalation.tailwind_classes, '');
+    assert.deepStrictEqual(importantEscalation.unmapped_css, [
+        'height: 100vh;',
+        'height: 100dvh !important;',
+    ]);
+
+    // Earlier !important blocks non-important progressive declaration
+    const blockedProgressive = cssToTailwind('height: 100vh !important; height: 100dvh;');
+    assert.strictEqual(blockedProgressive.tailwind_classes, 'h-screen');
+    assert.deepStrictEqual(blockedProgressive.unmapped_css, []);
+
+    // Shorthand families: flex longhand + progressive flex shorthand
+    const flexProgressive = cssToTailwind('flex-grow: 0; flex: 1 1 10cqw;');
+    assert.strictEqual(flexProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(flexProgressive.unmapped_css, ['flex-grow: 0;', 'flex: 1 1 10cqw;']);
+
+    // Shorthand families: padding shorthand + progressive padding shorthand
+    const paddingProgressive = cssToTailwind('padding: 1rem; padding: 2cqi 2rem;');
+    assert.strictEqual(paddingProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(paddingProgressive.unmapped_css, ['padding: 1rem;', 'padding: 2cqi 2rem;']);
+
+    // Shorthand families: progressive shorthand followed by longhand keeps whole family atomic
+    const marginChain = cssToTailwind('margin-top: 1rem; margin: 2cqb 1rem; margin-bottom: 0;');
+    assert.strictEqual(marginChain.tailwind_classes, '');
+    assert.deepStrictEqual(marginChain.unmapped_css, [
+        'margin-top: 1rem;',
+        'margin: 2cqb 1rem;',
+        'margin-bottom: 0;',
+    ]);
+
+    // Non-progressive shorthand later overrides progressive family cleanly
+    const resetFamily = cssToTailwind('padding: 1rem; padding: 2cqi 2rem; padding: 2rem;');
+    assert.strictEqual(resetFamily.tailwind_classes, 'p-8');
+    assert.deepStrictEqual(resetFamily.unmapped_css, []);
+});
+
+test('R03 component-styles #6, #7, #13, #14: Sass at-rule rejection, quote-aware backticks, multiline selectors vs prose, and clause-first negation', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    // #6: Reject all Sass-only at-rules
+    const sassSnippets = [
+        '@mixin btn { color: red; } .a { color: blue; }',
+        '.a { @include btn; color: red; }',
+        '.a { @extend .base; color: red; }',
+        '@use "sass:math"; .a { color: red; }',
+        '@forward "tokens"; .a { color: red; }',
+        '@function double($n) { @return $n; } .a { color: red; }',
+        '@each $k in a, b { .a { color: red; } }',
+        '@for $i from 1 through 2 { .a { color: red; } }',
+        '@while true { .a { color: red; } }',
+        '@if true { .a { color: red; } } @else { .b { color: blue; } }',
+        '@debug "hi"; .a { color: red; }',
+        '@warn "hi"; .a { color: red; }',
+        '@error "hi"; .a { color: red; }',
+    ];
+    for (const snippet of sassSnippets) {
+        t.mock.method(componentDeps, 'chat', async () => snippet);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected Sass at-rule rejection for: ${snippet}`);
+    }
+
+    // #7: Unquoted backtick rejected, quoted/commented backticks allowed
+    t.mock.method(componentDeps, 'chat', async () => '`.card` { color: red; }');
+    assert.ok((await generateComponentStyles('card')).error);
+
+    t.mock.method(componentDeps, 'chat', async () => '.code::before { content: "```"; }');
+    const quotedTicks = await generateComponentStyles('code block');
+    assert.strictEqual(quotedTicks.css, '.code::before { content: "```"; }');
+    postcss.parse(quotedTicks.css);
+
+    t.mock.method(componentDeps, 'chat', async () => '/* ``` */ .card { color: red; }');
+    const commentedTicks = await generateComponentStyles('card');
+    assert.strictEqual(commentedTicks.css, '/* ``` */ .card { color: red; }');
+    postcss.parse(commentedTicks.css);
+
+    // #13: Valid multiline selectors accepted
+    const validSelectors = [
+        ':is(\n  .a,\n  .b\n) { color: red; }',
+        '.card >\n.title { color: red; }',
+        '.card\n> .title { color: red; }',
+        '.card\n+ .card { margin-top: 1rem; }',
+        '.card\n~ .card { opacity: 0.9; }',
+        '.card\n.title { color: red; }',
+        'h1, h2, h3,\n.title { color: red; }',
+    ];
+    for (const selCss of validSelectors) {
+        t.mock.method(componentDeps, 'chat', async () => selCss);
+        const res = await generateComponentStyles('card');
+        assert.strictEqual(res.css, selCss, `Expected valid multiline selector to pass: ${selCss}`);
+        postcss.parse(res.css);
+    }
+
+    // #13: Prose preambles rejected
+    const prosePreambles = [
+        'Here is your CSS:\n.card { color: red; }',
+        'Here is your CSS\n.card { color: red; }',
+        'Sure, here is the card style\n.card { color: red; }',
+        'This component uses modern CSS.\n.card { color: red; }',
+        'Card styles\n.card { color: red; }',
+    ];
+    for (const bad of prosePreambles) {
+        t.mock.method(componentDeps, 'chat', async () => bad);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected prose preamble rejection for: ${bad}`);
+    }
+
+    // #14 & Carbon P2 #1: Clause-first negation suppresses both effects across chained conjunctions
+    for (const desc of [
+        'button without hover with no glass',
+        'button without glass but no hover',
+        'glass card with no blur with no hover',
+    ]) {
+        const css = buildDeterministicComponentCss(desc);
+        postcss.parse(css);
+        assert.strictEqual(css.includes('backdrop-filter'), false, `Unexpected blur for: ${desc}`);
+        assert.strictEqual(css.includes(':hover'), false, `Unexpected hover for: ${desc}`);
+    }
+
+    const contrastKeepHover = buildDeterministicComponentCss('glass card without blur but interactive');
+    postcss.parse(contrastKeepHover);
+    assert.strictEqual(contrastKeepHover.includes('backdrop-filter'), false);
+    assert.ok(contrastKeepHover.includes(':hover'));
+
+    const contrastKeepGlass = buildDeterministicComponentCss('card without hover featuring glass');
+    postcss.parse(contrastKeepGlass);
+    assert.strictEqual(contrastKeepGlass.includes(':hover'), false);
+    assert.ok(contrastKeepGlass.includes('backdrop-filter'));
+});
+
+test('R03 layout #15 & #16: custom elements with _ or . and ASCII-only raw-text closing-tag boundaries', () => {
+    // #15: custom elements with underscore and dot
+    const customGrid = buildDeterministicLayoutAnalysis('<acme_data-table class="grid"></acme_data-table>');
+    assert.ok(customGrid.includes('CSS Grid'));
+
+    const customQuotedTable = buildDeterministicLayoutAnalysis('<my.app-view title="<table>"></my.app-view>');
+    assert.ok(customQuotedTable.includes('CSS Flexbox'));
+    assert.strictEqual(customQuotedTable.includes('CSS Grid'), false);
+
+    // #16: NBSP (\u00a0) must NOT prematurely close raw-text tags
+    const nbspScript = buildDeterministicLayoutAnalysis(
+        '<script>const x = "</script\u00a0><table class=\'grid\'></table>";</script><nav><a>Home</a></nav>'
+    );
+    assert.ok(nbspScript.includes('CSS Flexbox'));
+    assert.strictEqual(nbspScript.includes('CSS Grid'), false);
+
+    const nbspStyle = buildDeterministicLayoutAnalysis(
+        '<style>.a::after { content: "</style\u00a0><div class=\'grid\'></div>"; }</style><nav><a>Home</a></nav>'
+    );
+    assert.ok(nbspStyle.includes('CSS Flexbox'));
+    assert.strictEqual(nbspStyle.includes('CSS Grid'), false);
+});
