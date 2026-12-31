@@ -23,13 +23,22 @@ function safeParseMetadata(raw) {
     }
 }
 
-function normalizeParadigm(meta) {
-    const trimmed = String(meta?.paradigm || 'universal').trim().toLowerCase();
+function tryGetRawDb() {
+    try {
+        return getRawDb();
+    } catch {
+        return null;
+    }
+}
+
+function normalizeParadigm(rawParadigm) {
+    const value = rawParadigm && typeof rawParadigm === 'object' ? rawParadigm.paradigm : rawParadigm;
+    const trimmed = String(value || 'universal').trim().toLowerCase();
     return trimmed.length > 0 ? trimmed : 'universal';
 }
 
 function makeRuleKey(normParadigm, normContent) {
-    return `${normParadigm}::${normContent}`;
+    return JSON.stringify([normParadigm, normContent]);
 }
 
 /**
@@ -51,7 +60,17 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
     const embedFn = typeof options?.embedFn === 'function' ? options.embedFn : getEmbedding;
     console.log(`Seeding ${rules.length} ${label} rules...`);
 
-    // 1. Precompute all embeddings BEFORE touching the database
+    // 1. Bind to the initialized database handle before async embedding preparation
+    await getDb();
+    const boundRawDb = getRawDb();
+
+    if (truncateFirst && hasVecDimensionMismatch() && options?.allowLexicalOnly !== true) {
+        throw new Error(
+            'Aborting destructive reseed: existing vector table dimension does not match EMBED_DIMENSION; pass { allowLexicalOnly: true } to allow lexical-only replacement'
+        );
+    }
+
+    // 2. Precompute all embeddings BEFORE opening any write transaction
     const prepared = [];
     for (let i = 0; i < rules.length; i++) {
         const rule = rules[i];
@@ -71,7 +90,8 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
                 `Embedding dimension mismatch for rule at index ${i}: expected ${config.embedding.dimension}, got ${vec.length}`
             );
         }
-        const normParadigm = normalizeParadigm(safeMeta);
+        const normParadigm = normalizeParadigm(safeMeta.paradigm);
+        const persistedMeta = { ...safeMeta, paradigm: normParadigm };
         const normContent = normalizeRuleContent(rule.content);
         const replaces = Array.isArray(rule.replaces)
             ? rule.replaces
@@ -83,8 +103,8 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
             normalizedContent: normContent,
             normParadigm,
             ruleKey: makeRuleKey(normParadigm, normContent),
-            metadata: safeMeta,
-            canonicalMetadata: canonicalJsonStringify(safeMeta),
+            metadata: persistedMeta,
+            canonicalMetadata: canonicalJsonStringify(persistedMeta),
             replaces,
             vec: hasNonZeroVector ? vec : null,
         });
@@ -100,11 +120,20 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
         }
     }
 
-    // 2. Ensure schema is initialized, then run truncation + inserts atomically
-    await getDb();
+    // 3. Re-verify the bound handle did not change during async embedding prep, then commit atomically
+    if (tryGetRawDb() !== boundRawDb || boundRawDb.open === false) {
+        throw new Error('Database handle was replaced during seed preparation');
+    }
+
+    if (truncateFirst && hasVecDimensionMismatch() && options?.allowLexicalOnly !== true) {
+        throw new Error(
+            'Aborting destructive reseed: existing vector table dimension does not match EMBED_DIMENSION; pass { allowLexicalOnly: true } to allow lexical-only replacement'
+        );
+    }
+
     const canWriteVec = !hasVecDimensionMismatch();
 
-    const seedTx = getRawDb().transaction(() => {
+    const seedTx = boundRawDb.transaction(() => {
         if (truncateFirst) {
             console.log('⚠ Clearing existing rules before re-seed...');
             run(`DELETE FROM frontend_rag WHERE type = 'design_rule'`);
@@ -202,7 +231,7 @@ export async function seedRules(rules, label, truncateFirst = false, options = {
 
             run(
                 `INSERT INTO frontend_rag_fts (rowid, content, category, paradigm) VALUES (?, ?, ?, ?)`,
-                [lastInsertRowid, item.content, String(item.metadata.category || ''), String(item.metadata.paradigm || 'universal')]
+                [lastInsertRowid, item.content, String(item.metadata.category || ''), item.normParadigm]
             );
 
             if (item.vec && canWriteVec) {

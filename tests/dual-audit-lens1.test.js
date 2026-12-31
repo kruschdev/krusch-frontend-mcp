@@ -854,14 +854,38 @@ test('R02 #1: rag-engine rejects pending async operations when raw DB handle is 
 test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline check', withIsolatedMemoryDb(async () => {
     const origDateNow = Date.now;
     try {
-        // Part A: Owner final deadline check before publishing initializedRawDb
+        // Part A: Owner final deadline check fires AFTER schema, migrations, and FTS5 backfill
+        // right before publishing initializedRawDb
+        const raw = initDb(':memory:');
+        raw.exec(`
+            CREATE TABLE frontend_rag (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                parent_id INTEGER REFERENCES frontend_rag(id),
+                version_id INTEGER DEFAULT 1,
+                status TEXT DEFAULT 'active',
+                action_trace TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO frontend_rag (type, content, metadata, status)
+            VALUES ('design_rule', 'Backfill sentinel rule', '{"category":"layout","paradigm":"universal"}', 'active');
+        `);
+
         let fakeNow = 10_000;
-        let nowCalls = 0;
+        let reachedFinalBoundary = false;
         Date.now = () => {
-            nowCalls++;
-            // Advance past owner's 50ms deadline after initial checks
-            if (nowCalls >= 4) {
-                fakeNow = 10_200;
+            if (!reachedFinalBoundary && raw.open) {
+                try {
+                    const row = raw.prepare('SELECT COUNT(*) AS c FROM frontend_rag_fts').get();
+                    if (row && row.c === 1) {
+                        reachedFinalBoundary = true;
+                        fakeNow = 10_200;
+                    }
+                } catch {
+                    // frontend_rag_fts not created yet
+                }
             }
             return fakeNow;
         };
@@ -870,10 +894,14 @@ test('R02 #2: getDb enforces per-waiter deadline race and owner final deadline c
             () => getDb({ timeoutMs: 50 }),
             /Database initialization timed out after 50ms/
         );
+        assert.equal(
+            reachedFinalBoundary,
+            true,
+            'Timeout must fire at the final deadline check after FTS5 backfill completes'
+        );
 
-        // Restore real clock and verify state was not poisoned
+        // Restore real clock and verify state was not poisoned (same handle recovers cleanly)
         Date.now = origDateNow;
-        resetDbForTest();
         const recovered = await getDb();
         assert.equal(recovered, true);
 
@@ -1180,4 +1208,267 @@ test('R02 #4/#5/#6/#7: seed-utils zero-vector reseed guard, rule vector backfill
     assert.equal(activeTouchRule.parent_id, legacyId);
     assert.equal(activeTouchRule.version_id, 2);
     assert.equal(query('SELECT id FROM frontend_rag_vec WHERE id = ?', [BigInt(activeTouchRule.id)]).length, 1);
+}));
+
+// ── 9. R03 Lens 1 Regression Tests (Astra #1-#8) ─────────────────────────────
+
+test('R03 #1: cold-start operations reject cleanly when DB1 is replaced by DB2 mid-await without touching DB2', withIsolatedMemoryDb(async () => {
+    // Cold start: no raw DB open yet (preAwaitRawDb === null)
+    const pAdd = addRagItem('design_rule', 'Cold-start write intended for DB1', { category: 'layout' });
+    const pUpsert = upsertRagItem('figma_token', 'Cold-start token for DB1', { name: 'cold-tok', category: 'color' }, null, 'name');
+    const pSearch = searchRag(null, 5, 0.5, null, 'Cold-start');
+    const pFts = searchRagFts('Cold-start', 5);
+
+    // Replace DB1 with DB2 synchronously while cold-start operations are awaiting init
+    resetDbForTest();
+    initDb(':memory:');
+
+    // Concurrently initialize DB2 so DB2 is live and active while DB1 callers unwind
+    const db2Ready = await getDb();
+    assert.equal(db2Ready, true);
+
+    for (const p of [pAdd, pUpsert, pSearch, pFts]) {
+        await assert.rejects(
+            () => p,
+            /Database handle was replaced before operation completed/
+        );
+    }
+
+    // DB2 must remain completely untouched
+    assert.equal(query('SELECT * FROM frontend_rag').length, 0);
+}));
+
+test('R03 #7: shared getDb() rejects cleanly across DB handle replacement both in-flight and post-init', withIsolatedMemoryDb(async () => {
+    // Part A: In-flight shared getDb() callers both reject when DB1 is replaced before init completes
+    const pInFlight1 = getDb();
+    const pInFlight2 = getDb();
+
+    resetDbForTest();
+    initDb(':memory:');
+
+    // A fresh caller arriving after DB2 is opened gets a fresh entry for DB2 and succeeds
+    const pDb2 = getDb();
+
+    await assert.rejects(() => pInFlight1, /Database handle changed during initialization/);
+    await assert.rejects(() => pInFlight2, /Database handle changed during initialization/);
+    assert.equal(await pDb2, true);
+
+    // Part B: Already-initialized getDb() waiter rejects if DB2 is replaced by DB3 before await resumes
+    const pShared = getDb();
+    resetDbForTest();
+    initDb(':memory:');
+
+    await assert.rejects(
+        () => pShared,
+        /Database handle was replaced before initialization completed/
+    );
+
+    // DB3 initializes cleanly afterwards
+    assert.equal(await getDb(), true);
+}));
+
+test('R03 #2: seedRules rejects when the bound raw DB handle is replaced during async embedding preparation', withIsolatedMemoryDb(async () => {
+    await getDb();
+    const vec = makeUnitVector(config.embedding.dimension, 1, 0.8);
+
+    await assert.rejects(
+        () => seedRules(
+            [{ content: 'Rule prepared against DB1', metadata: { category: 'layout', paradigm: 'universal' } }],
+            'displaced-handle',
+            false,
+            {
+                embedFn: async () => {
+                    // Displace DB1 with DB2 during async embedding preparation
+                    resetDbForTest();
+                    initDb(':memory:');
+                    await getDb();
+                    return vec;
+                },
+            }
+        ),
+        /Database handle was replaced during seed preparation/
+    );
+
+    // DB2 must remain untouched with zero leaked rules
+    assert.equal(query(`SELECT * FROM frontend_rag WHERE type = 'design_rule'`).length, 0);
+}));
+
+test('R03 #3: seedRules aborts destructive reseed on existing vector dimension mismatch unless allowLexicalOnly is true', withIsolatedMemoryDb(async () => {
+    const origError = console.error;
+    console.error = () => {};
+    try {
+        // Pre-create DB with legacy float[4] vector table while config.embedding.dimension is 1024
+        const raw = initDb(':memory:');
+        const sqliteVec = await import('sqlite-vec');
+        sqliteVec.load(raw);
+        raw.exec(`
+            CREATE TABLE frontend_rag (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                parent_id INTEGER REFERENCES frontend_rag(id),
+                version_id INTEGER DEFAULT 1,
+                status TEXT DEFAULT 'active',
+                action_trace TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE VIRTUAL TABLE frontend_rag_vec USING vec0(
+                id INTEGER PRIMARY KEY,
+                embedding float[4]
+            );
+            CREATE VIRTUAL TABLE frontend_rag_fts USING fts5(content, category, paradigm);
+        `);
+
+        await getDb();
+        const existingId = await addRagItem(
+            'design_rule',
+            'Existing rule on legacy float4 DB',
+            { category: 'spacing', paradigm: 'universal' },
+            null
+        );
+        assert.ok(existingId > 0);
+
+        const vec1024 = makeUnitVector(config.embedding.dimension, 1, 0.9);
+        await assert.rejects(
+            () => seedRules(
+                [{ content: 'Replacement rule blocked by mismatch', metadata: { category: 'spacing', paradigm: 'universal' } }],
+                'dim-mismatch-guard',
+                true,
+                { embedFn: async () => vec1024 }
+            ),
+            /Aborting destructive reseed: existing vector table dimension does not match EMBED_DIMENSION/
+        );
+
+        // Existing rule must remain intact
+        const remaining = query(`SELECT id, content FROM frontend_rag WHERE type = 'design_rule' AND status = 'active'`);
+        assert.equal(remaining.length, 1);
+        assert.equal(remaining[0].id, existingId);
+
+        // Explicit allowLexicalOnly: true permits lexical-only replacement
+        const replaced = await seedRules(
+            [{ content: 'Allowed lexical replacement rule', metadata: { category: 'spacing', paradigm: 'universal' } }],
+            'dim-mismatch-lexical-ok',
+            true,
+            { embedFn: async () => vec1024, allowLexicalOnly: true }
+        );
+        assert.equal(replaced, 1);
+        const afterRows = query(`SELECT content FROM frontend_rag WHERE type = 'design_rule' AND status = 'active'`);
+        assert.equal(afterRows.length, 1);
+        assert.equal(afterRows[0].content, 'Allowed lexical replacement rule');
+        assert.equal(query('SELECT id FROM frontend_rag_vec').length, 0);
+    } finally {
+        console.error = origError;
+    }
+}));
+
+test('R03 #4: seedRules uses unambiguous JSON-tuple compound dedupe key isolating delimiter collisions', withIsolatedMemoryDb(async () => {
+    const vec = makeUnitVector(config.embedding.dimension, 2, 0.7);
+    const rules = [
+        { content: 'dark::Focus', metadata: { category: 'color', paradigm: 'brand' } },
+        { content: 'Focus', metadata: { category: 'color', paradigm: 'brand::dark' } },
+    ];
+
+    const inserted = await seedRules(rules, 'delimiter-isolation', false, { embedFn: async () => vec });
+    assert.equal(inserted, 2);
+
+    const rows = query(
+        `SELECT content, metadata FROM frontend_rag WHERE type = 'design_rule' AND status = 'active' ORDER BY id ASC`
+    );
+    assert.equal(rows.length, 2);
+    assert.deepEqual(
+        rows.map((r) => [JSON.parse(r.metadata).paradigm, r.content]),
+        [
+            ['brand', 'dark::Focus'],
+            ['brand::dark', 'Focus'],
+        ]
+    );
+
+    // Re-seeding both must be idempotent
+    const reseeded = await seedRules(rules, 'delimiter-isolation-retry', false, { embedFn: async () => vec });
+    assert.equal(reseeded, 0);
+}));
+
+test('R03 #5: upsertRagItem enforces typed JSON matching so booleans, numbers, and strings never collide', withIsolatedMemoryDb(async () => {
+    const vec = makeUnitVector(config.embedding.dimension, 3, 0.8);
+
+    const rBoolTrue = await upsertRagItem('figma_token', 'Bool true token', { value: true, category: 'flag' }, vec, 'value');
+    const rNumOne = await upsertRagItem('figma_token', 'Numeric 1 token', { value: 1, category: 'scale' }, vec, 'value');
+    const rStrOne = await upsertRagItem('figma_token', 'String "1" token', { value: '1', category: 'label' }, vec, 'value');
+    const rBoolFalse = await upsertRagItem('figma_token', 'Bool false token', { value: false, category: 'flag' }, vec, 'value');
+    const rNumZero = await upsertRagItem('figma_token', 'Numeric 0 token', { value: 0, category: 'scale' }, vec, 'value');
+
+    assert.equal(rBoolTrue.action, 'inserted');
+    assert.equal(rNumOne.action, 'inserted');
+    assert.equal(rStrOne.action, 'inserted');
+    assert.equal(rBoolFalse.action, 'inserted');
+    assert.equal(rNumZero.action, 'inserted');
+    assert.equal(query(`SELECT id FROM frontend_rag WHERE type = 'figma_token' AND status = 'active'`).length, 5);
+
+    // Updating boolean true must only deprecate the boolean true row, leaving numeric 1 and string "1" active
+    const updatedTrue = await upsertRagItem('figma_token', 'Bool true token v2', { value: true, category: 'flag' }, vec, 'value');
+    assert.equal(updatedTrue.action, 'updated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [rBoolTrue.id])[0].status, 'deprecated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [rNumOne.id])[0].status, 'active');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [rStrOne.id])[0].status, 'active');
+
+    // Re-upserting numeric 1 unchanged must hit numeric 1 without touching boolean or string rows
+    const unchangedNumOne = await upsertRagItem('figma_token', 'Numeric 1 token', { value: 1, category: 'scale' }, vec, 'value');
+    assert.equal(unchangedNumOne.action, 'unchanged');
+    assert.equal(unchangedNumOne.id, rNumOne.id);
+
+    // Updating string "1" must only deprecate the string "1" row
+    const updatedStrOne = await upsertRagItem('figma_token', 'String "1" token v2', { value: '1', category: 'label' }, vec, 'value');
+    assert.equal(updatedStrOne.action, 'updated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [rStrOne.id])[0].status, 'deprecated');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [rNumOne.id])[0].status, 'active');
+    assert.equal(query('SELECT status FROM frontend_rag WHERE id = ?', [updatedTrue.id])[0].status, 'active');
+}));
+
+test('R03 #6: seedRules persists canonical lowercase paradigm and SQL search matches legacy uppercase paradigms case-insensitively', withIsolatedMemoryDb(async () => {
+    const vec = makeUnitVector(config.embedding.dimension, 4, 0.9);
+    const ruleText = 'Stream server-rendered edge layouts with crisp 1px borders';
+
+    const inserted = await seedRules(
+        [{ content: ruleText, metadata: { category: 'layout', paradigm: 'VERCEL' } }],
+        'uppercase-paradigm',
+        false,
+        { embedFn: async () => vec }
+    );
+    assert.equal(inserted, 1);
+
+    // Persisted metadata and FTS5 column must be canonical lowercase 'vercel'
+    const stored = query(`SELECT id, metadata FROM frontend_rag WHERE content = ? AND status = 'active'`, [ruleText])[0];
+    assert.equal(JSON.parse(stored.metadata).paradigm, 'vercel');
+    const ftsRow = query(`SELECT paradigm FROM frontend_rag_fts WHERE rowid = ?`, [stored.id])[0];
+    assert.equal(ftsRow.paradigm, 'vercel');
+
+    // Re-seeding with lowercase 'vercel' deduplicates cleanly
+    const deduped = await seedRules(
+        [{ content: ruleText, metadata: { category: 'layout', paradigm: 'vercel' } }],
+        'lowercase-dedupe',
+        false,
+        { embedFn: async () => vec }
+    );
+    assert.equal(deduped, 0);
+
+    // Pre-existing legacy row with uppercase 'VERCEL' in metadata must still match lowercase 'vercel' queries
+    const legacyText = 'Legacy uppercase vercel edge caching guideline';
+    const legacyId = await addRagItem(
+        'design_rule',
+        legacyText,
+        { category: 'performance', paradigm: 'VERCEL' },
+        vec
+    );
+    assert.ok(legacyId > 0);
+
+    const ftsHits = await searchRagFts('edge', 10, 'vercel', 'design_rule');
+    const ftsHitIds = ftsHits.map((r) => r.id);
+    assert.ok(ftsHitIds.includes(stored.id), 'FTS search must find canonicalized seeded rule');
+    assert.ok(ftsHitIds.includes(legacyId), 'FTS search must match legacy uppercase VERCEL row for lowercase vercel query');
+
+    const hybridHits = await searchRag(vec, 10, 0.5, 'vercel', 'edge', 'design_rule');
+    const hybridHitIds = hybridHits.map((r) => r.id);
+    assert.ok(hybridHitIds.includes(stored.id), 'Hybrid vector+FTS search must find canonicalized seeded rule');
+    assert.ok(hybridHitIds.includes(legacyId), 'Hybrid vector+FTS search must match legacy uppercase VERCEL row for lowercase vercel query');
 }));

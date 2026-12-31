@@ -2,10 +2,8 @@ import { initDb, query, run, getDb as getRawDb, exec } from './lib/db.js';
 import * as sqliteVec from 'sqlite-vec';
 import { config, MEMORY_DB_PATH } from './config.js';
 
-let dbPromise = null;
+let dbInitEntry = null;
 let initializedRawDb = null;
-let dbInitInFlight = false;
-let activeInitToken = null;
 let activeVecDimension = null;
 let vecDimensionMismatch = false;
 
@@ -22,17 +20,34 @@ function tryGetRawDb() {
     }
 }
 
-function assertHandleUnchanged(preAwaitRawDb) {
-    const postAwaitRawDb = tryGetRawDb();
-    if (!postAwaitRawDb || postAwaitRawDb.open === false) {
+function assertBoundHandleIntact(boundDb) {
+    const currentRawDb = tryGetRawDb();
+    if (!boundDb || !currentRawDb || currentRawDb !== boundDb || boundDb.open === false) {
         throw new Error('Database handle was replaced before operation completed');
     }
-    if (preAwaitRawDb !== null && postAwaitRawDb !== preAwaitRawDb) {
+}
+
+async function acquireOperationDb() {
+    const preAwaitRawDb = tryGetRawDb();
+    let boundDb;
+    try {
+        boundDb = await getInitializedDb();
+    } catch (err) {
+        if (
+            err instanceof Error &&
+            (err.message === 'Database handle was replaced before initialization completed' ||
+                err.message === 'Database handle changed during initialization' ||
+                err.message === 'Database initialization superseded or cancelled')
+        ) {
+            throw new Error('Database handle was replaced before operation completed', { cause: err });
+        }
+        throw err;
+    }
+    if (preAwaitRawDb !== null && boundDb !== preAwaitRawDb) {
         throw new Error('Database handle was replaced before operation completed');
     }
-    if (initializedRawDb !== null && postAwaitRawDb !== initializedRawDb) {
-        throw new Error('Database handle was replaced before operation completed');
-    }
+    assertBoundHandleIntact(boundDb);
+    return boundDb;
 }
 
 /**
@@ -342,57 +357,68 @@ function raceWithCallerGuards(promise, timeoutMs, signal) {
  * Reset the cached rag-engine initialization promise for isolated unit tests.
  */
 export function resetRagEngineForTest() {
-    dbPromise = null;
+    dbInitEntry = null;
     initializedRawDb = null;
-    dbInitInFlight = false;
-    activeInitToken = null;
     activeVecDimension = null;
     vecDimensionMismatch = false;
 }
 
 /**
- * Initialize the SQLite database with sqlite-vec extension and FTS5 lexical index.
- * Uses a cached Promise to guarantee exactly one initialization
- * even under concurrent calls, with timeout and AbortSignal support (ARCH-01).
+ * Internal handle-bound database initializer returning the exact initialized raw SQLite handle.
+ * Guarantees concurrent callers only share an entry bound to the same raw handle and always
+ * re-verify handle identity after awaiting.
+ *
  * @param {{ timeoutMs?: number, signal?: AbortSignal }} [options]
- * @returns {Promise<true>}
+ * @returns {Promise<object>}
  */
-export async function getDb(options = {}) {
+async function getInitializedDb(options = {}) {
     const signal = options?.signal;
     const callerTimeoutMs = resolveInitTimeoutMs(options);
     if (signal?.aborted) {
         throw new Error('Database initialization aborted via AbortSignal');
     }
 
-    const rawCheck = tryGetRawDb();
-    if (!dbInitInFlight && (!rawCheck || rawCheck !== initializedRawDb)) {
-        dbPromise = null;
-        initializedRawDb = null;
-        activeInitToken = null;
-        activeVecDimension = null;
-        vecDimensionMismatch = false;
+    const entryRawDb = tryGetRawDb();
+    if (dbInitEntry) {
+        const canReuseActive =
+            !dbInitEntry.settled &&
+            (dbInitEntry.targetRawDb === null ||
+                (entryRawDb !== null && dbInitEntry.targetRawDb === entryRawDb));
+        const canReuseResolved =
+            dbInitEntry.settled &&
+            entryRawDb !== null &&
+            entryRawDb.open !== false &&
+            initializedRawDb === entryRawDb &&
+            dbInitEntry.targetRawDb === entryRawDb;
+        if (!canReuseActive && !canReuseResolved) {
+            dbInitEntry = null;
+            initializedRawDb = null;
+            activeVecDimension = null;
+            vecDimensionMismatch = false;
+        }
     }
 
-    if (!dbPromise) {
+    let entry = dbInitEntry;
+    let isOwner = false;
+
+    if (!entry) {
+        isOwner = true;
         const timeoutMs = callerTimeoutMs;
         const deadline = Date.now() + timeoutMs;
-        const initToken = {};
-        activeInitToken = initToken;
-        dbInitInFlight = true;
+        entry = { promise: null, targetRawDb: entryRawDb, settled: false };
+        dbInitEntry = entry;
 
         const resetOwnedInitState = () => {
-            if (activeInitToken === initToken) {
-                dbPromise = null;
+            if (dbInitEntry === entry) {
+                dbInitEntry = null;
                 initializedRawDb = null;
-                dbInitInFlight = false;
-                activeInitToken = null;
                 activeVecDimension = null;
                 vecDimensionMismatch = false;
             }
         };
 
         const checkOwnedBoundary = () => {
-            if (activeInitToken !== initToken) {
+            if (dbInitEntry !== entry) {
                 throw new Error('Database initialization superseded or cancelled');
             }
             try {
@@ -414,10 +440,17 @@ export async function getDb(options = {}) {
             checkOwnedBoundary();
             // Allow config override for test isolation
             const dbPath = config.memoryDbPath || MEMORY_DB_PATH;
-            const openedRawDb = await initDb(dbPath);
-            checkOwnedBoundary();
-            const targetRawDb = openedRawDb || getRawDb();
+            const openedOrPromise = initDb(dbPath);
+            if (openedOrPromise && typeof openedOrPromise.then !== 'function') {
+                entry.targetRawDb = openedOrPromise;
+            }
+            const openedRawDb = await openedOrPromise;
+            const targetRawDb = openedRawDb || tryGetRawDb();
+            if (entry.targetRawDb === null && targetRawDb) {
+                entry.targetRawDb = targetRawDb;
+            }
             assertInitHandleIntact(targetRawDb);
+            checkOwnedBoundary();
 
             // Load sqlite-vec extension
             sqliteVec.load(targetRawDb);
@@ -513,43 +546,69 @@ export async function getDb(options = {}) {
             }
 
             initializedRawDb = targetRawDb;
-            return true;
+            return targetRawDb;
         })();
 
         // Avoid unhandled rejection if initTask fails after timeout/abort wins the race
         initTask.catch(() => {});
 
-        const managedPromise = raceWithCallerGuards(initTask, timeoutMs, signal)
-            .then(
-                (res) => res,
-                (err) => {
-                    resetOwnedInitState();
-                    throw err;
+        const managedPromise = raceWithCallerGuards(initTask, timeoutMs, signal).then(
+            (targetRawDb) => {
+                if (dbInitEntry === entry) {
+                    entry.settled = true;
                 }
-            )
-            .finally(() => {
-                if (activeInitToken === initToken) {
-                    dbInitInFlight = false;
-                }
-            });
+                return targetRawDb;
+            },
+            (err) => {
+                resetOwnedInitState();
+                throw err;
+            }
+        );
 
-        dbPromise = managedPromise;
-        return managedPromise;
+        // Avoid unhandled rejection if a superseded owner promise settles without direct waiters
+        managedPromise.catch(() => {});
+
+        entry.promise = managedPromise;
     }
 
-    return raceWithCallerGuards(dbPromise, callerTimeoutMs, signal);
+    const acquiredDb = isOwner
+        ? await entry.promise
+        : await raceWithCallerGuards(entry.promise, callerTimeoutMs, signal);
+
+    const currentRawDb = tryGetRawDb();
+    if (
+        !currentRawDb ||
+        currentRawDb !== acquiredDb ||
+        currentRawDb !== initializedRawDb ||
+        currentRawDb.open === false
+    ) {
+        throw new Error('Database handle was replaced before initialization completed');
+    }
+
+    return acquiredDb;
+}
+
+/**
+ * Initialize the SQLite database with sqlite-vec extension and FTS5 lexical index.
+ * Uses a handle-bound cached entry to guarantee exactly one initialization per handle
+ * even under concurrent calls, with timeout and AbortSignal support (ARCH-01).
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [options]
+ * @returns {Promise<true>}
+ */
+export async function getDb(options = {}) {
+    await getInitializedDb(options);
+    return true;
 }
 
 export async function addRagItem(type, content, metadata, embeddingVector = null, parentId = null, actionTrace = null) {
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
 
     const safeMeta = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
     const canonicalMetaStr = canonicalJsonStringify(safeMeta);
     const hasNonZeroVector = validateStorageVector(embeddingVector);
 
-    const writeTx = getRawDb().transaction(() => {
+    assertBoundHandleIntact(boundDb);
+    const writeTx = boundDb.transaction(() => {
         let versionId = 1;
         if (parentId) {
             const parent = query('SELECT version_id, status FROM frontend_rag WHERE id = ?', [parentId])[0];
@@ -604,28 +663,66 @@ export async function upsertRagItem(type, content, metadata, embeddingVector = n
         throw new Error(`Invalid matchField: ${String(matchField)}`);
     }
 
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
 
     const safeMeta = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
     const canonicalMetaStr = canonicalJsonStringify(safeMeta);
     const hasNonZeroVector = validateStorageVector(embeddingVector);
     const matchValue = safeMeta[matchField];
+    const jsonPath = '$.' + matchField;
 
-    const upsertTx = getRawDb().transaction(() => {
-        const matches = (typeof matchValue === 'string' || typeof matchValue === 'number')
-            ? query(
+    assertBoundHandleIntact(boundDb);
+    const upsertTx = boundDb.transaction(() => {
+        let matches = [];
+        if (typeof matchValue === 'string') {
+            matches = query(
                 `SELECT id, content, metadata, version_id
                  FROM frontend_rag
                  WHERE type = ?
                    AND status = 'active'
                    AND json_valid(metadata)
-                   AND json_extract(metadata, '$.' || ?) = ?
+                   AND json_type(metadata, ?) = 'text'
+                   AND json_extract(metadata, ?) = ?
                  ORDER BY id DESC`,
-                [type, matchField, matchValue]
-            )
-            : [];
+                [type, jsonPath, jsonPath, matchValue]
+            );
+        } else if (typeof matchValue === 'number') {
+            if (Number.isFinite(matchValue)) {
+                matches = query(
+                    `SELECT id, content, metadata, version_id
+                     FROM frontend_rag
+                     WHERE type = ?
+                       AND status = 'active'
+                       AND json_valid(metadata)
+                       AND json_type(metadata, ?) IN ('integer', 'real')
+                       AND json_extract(metadata, ?) = ?
+                     ORDER BY id DESC`,
+                    [type, jsonPath, jsonPath, matchValue]
+                );
+            }
+        } else if (typeof matchValue === 'boolean') {
+            matches = query(
+                `SELECT id, content, metadata, version_id
+                 FROM frontend_rag
+                 WHERE type = ?
+                   AND status = 'active'
+                   AND json_valid(metadata)
+                   AND json_type(metadata, ?) = ?
+                 ORDER BY id DESC`,
+                [type, jsonPath, matchValue ? 'true' : 'false']
+            );
+        } else if (typeof matchValue === 'bigint') {
+            matches = query(
+                `SELECT id, content, metadata, version_id
+                 FROM frontend_rag
+                 WHERE type = ?
+                   AND status = 'active'
+                   AND json_valid(metadata)
+                   AND json_extract(metadata, ?) = ?
+                 ORDER BY id DESC`,
+                [type, jsonPath, matchValue]
+            );
+        }
 
         if (matches.length > 0) {
             const newest = matches[0];
@@ -745,7 +842,7 @@ function searchRagFtsSync(queryText, limit = 5, paradigm = null, itemType = null
     }
 
     if (paradigm) {
-        sql += ` AND (CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END IN (?, 'universal'))`;
+        sql += ` AND (LOWER(CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END) IN (LOWER(?), 'universal'))`;
         params.push(paradigm);
     }
 
@@ -784,16 +881,13 @@ function searchRagFtsSync(queryText, limit = 5, paradigm = null, itemType = null
  * @returns {Promise<Array<object>>}
  */
 export async function searchRagFts(queryText, limit = 5, paradigm = null, itemType = null) {
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
+    assertBoundHandleIntact(boundDb);
     return searchRagFtsSync(queryText, limit, paradigm, itemType);
 }
 
 export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, paradigm = null, queryText = null, itemType = null) {
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
 
     const hasValidVector =
         !vecDimensionMismatch &&
@@ -805,7 +899,8 @@ export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, par
 
     const effectiveMinConfidence = Number.isFinite(minConfidence) ? minConfidence : 0;
 
-    const readSnapshotTx = getRawDb().transaction(() => {
+    assertBoundHandleIntact(boundDb);
+    const readSnapshotTx = boundDb.transaction(() => {
         let vectorResults = [];
         if (hasValidVector) {
             try {
@@ -833,7 +928,7 @@ export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, par
                 }
 
                 if (paradigm) {
-                    querySql += ` AND (CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END IN (?, 'universal'))`;
+                    querySql += ` AND (LOWER(CASE WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.paradigm'), 'universal') ELSE 'universal' END) IN (LOWER(?), 'universal'))`;
                     queryParams.push(paradigm);
                 }
 
@@ -881,9 +976,8 @@ export async function searchRag(queryVector, limit = 5, minConfidence = 0.7, par
 }
 
 export async function getProvenance(id) {
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
+    assertBoundHandleIntact(boundDb);
 
     const rows = query(`
         WITH RECURSIVE lineage AS (
@@ -938,86 +1032,89 @@ export async function traverseGraph(id, direction = 'all', depth = 3) {
         return { error: `Invalid depth "${depth}". Expected an integer between 0 and ${MAX_GRAPH_DEPTH}.` };
     }
 
-    const preAwaitRawDb = tryGetRawDb();
-    await getDb();
-    assertHandleUnchanged(preAwaitRawDb);
+    const boundDb = await acquireOperationDb();
+    assertBoundHandleIntact(boundDb);
 
-    const baseRows = query(`SELECT id, type, version_id, status FROM frontend_rag WHERE id = ?`, [id]);
-    if (baseRows.length === 0) return { error: `ID ${id} not found.` };
-    const base = baseRows[0];
+    const graphTx = boundDb.transaction(() => {
+        const baseRows = query(`SELECT id, type, version_id, status FROM frontend_rag WHERE id = ?`, [id]);
+        if (baseRows.length === 0) return { error: `ID ${id} not found.` };
+        const base = baseRows[0];
 
-    let output = `=== 🕸️ Graph Traversal for ID: ${id} (Direction: ${direction}) ===\n\n`;
-    output += `[Base Node] ID: ${base.id} (Ver ${base.version_id}) | Type: ${base.type} | Status: ${base.status}\n\n`;
+        let output = `=== 🕸️ Graph Traversal for ID: ${id} (Direction: ${direction}) ===\n\n`;
+        output += `[Base Node] ID: ${base.id} (Ver ${base.version_id}) | Type: ${base.type} | Status: ${base.status}\n\n`;
 
-    if (direction === 'parents' || direction === 'all') {
-        const parents = depth === 0
-            ? []
-            : query(`
-                WITH RECURSIVE parents AS (
-                    SELECT id, parent_id, version_id, status, type, 1 as level,
-                           ',' || CAST(id AS INTEGER) || ',' as path
-                    FROM frontend_rag
-                    WHERE id = ?
+        if (direction === 'parents' || direction === 'all') {
+            const parents = depth === 0
+                ? []
+                : query(`
+                    WITH RECURSIVE parents AS (
+                        SELECT id, parent_id, version_id, status, type, 1 as level,
+                               ',' || CAST(id AS INTEGER) || ',' as path
+                        FROM frontend_rag
+                        WHERE id = ?
 
-                    UNION ALL
+                        UNION ALL
 
-                    SELECT p.id, p.parent_id, p.version_id, p.status, p.type, l.level + 1,
-                           l.path || CAST(p.id AS INTEGER) || ','
-                    FROM frontend_rag p
-                    INNER JOIN parents l ON l.parent_id = p.id
-                    WHERE l.level < ?
-                      AND instr(l.path, ',' || CAST(p.id AS INTEGER) || ',') = 0
-                )
-                SELECT id, parent_id, version_id, status, type, level
-                FROM parents
-                WHERE level > 1
-                ORDER BY level ASC;
-            `, [base.id, depth + 1]);
+                        SELECT p.id, p.parent_id, p.version_id, p.status, p.type, l.level + 1,
+                               l.path || CAST(p.id AS INTEGER) || ','
+                        FROM frontend_rag p
+                        INNER JOIN parents l ON l.parent_id = p.id
+                        WHERE l.level < ?
+                          AND instr(l.path, ',' || CAST(p.id AS INTEGER) || ',') = 0
+                    )
+                    SELECT id, parent_id, version_id, status, type, level
+                    FROM parents
+                    WHERE level > 1
+                    ORDER BY level ASC;
+                `, [base.id, depth + 1]);
 
-        output += `--- ⬆️ Parents (Depth ${depth}) ---\n`;
-        if (parents.length === 0) output += `No parents found.\n`;
-        for (const p of parents) {
-            const indent = '  '.repeat(p.level - 1);
-            output += `${indent}└─> ID: ${p.id} (Ver ${p.version_id}) | Type: ${p.type} | Status: ${p.status}\n`;
+            output += `--- ⬆️ Parents (Depth ${depth}) ---\n`;
+            if (parents.length === 0) output += `No parents found.\n`;
+            for (const p of parents) {
+                const indent = '  '.repeat(p.level - 1);
+                output += `${indent}└─> ID: ${p.id} (Ver ${p.version_id}) | Type: ${p.type} | Status: ${p.status}\n`;
+            }
+            output += `\n`;
         }
-        output += `\n`;
-    }
 
-    if (direction === 'children' || direction === 'all') {
-        const children = depth === 0
-            ? []
-            : query(`
-                WITH RECURSIVE children AS (
-                    SELECT id, parent_id, version_id, status, type, 1 as level,
-                           ',' || CAST(? AS INTEGER) || ',' || CAST(id AS INTEGER) || ',' as path
-                    FROM frontend_rag
-                    WHERE parent_id = ?
-                      AND id != ?
+        if (direction === 'children' || direction === 'all') {
+            const children = depth === 0
+                ? []
+                : query(`
+                    WITH RECURSIVE children AS (
+                        SELECT id, parent_id, version_id, status, type, 1 as level,
+                               ',' || CAST(? AS INTEGER) || ',' || CAST(id AS INTEGER) || ',' as path
+                        FROM frontend_rag
+                        WHERE parent_id = ?
+                          AND id != ?
 
-                    UNION ALL
+                        UNION ALL
 
-                    SELECT c.id, c.parent_id, c.version_id, c.status, c.type, l.level + 1,
-                           l.path || CAST(c.id AS INTEGER) || ','
-                    FROM frontend_rag c
-                    INNER JOIN children l ON c.parent_id = l.id
-                    WHERE l.level < ?
-                      AND instr(l.path, ',' || CAST(c.id AS INTEGER) || ',') = 0
-                )
-                SELECT id, parent_id, version_id, status, type, level
-                FROM children
-                ORDER BY level ASC;
-            `, [base.id, base.id, base.id, depth]);
+                        SELECT c.id, c.parent_id, c.version_id, c.status, c.type, l.level + 1,
+                               l.path || CAST(c.id AS INTEGER) || ','
+                        FROM frontend_rag c
+                        INNER JOIN children l ON c.parent_id = l.id
+                        WHERE l.level < ?
+                          AND instr(l.path, ',' || CAST(c.id AS INTEGER) || ',') = 0
+                    )
+                    SELECT id, parent_id, version_id, status, type, level
+                    FROM children
+                    ORDER BY level ASC;
+                `, [base.id, base.id, base.id, depth]);
 
-        output += `--- ⬇️ Children (Depth ${depth}) ---\n`;
-        if (children.length === 0) output += `No children found.\n`;
-        for (const c of children) {
-            const indent = '  '.repeat(c.level);
-            output += `${indent}└─> ID: ${c.id} (Ver ${c.version_id}) | Type: ${c.type} | Status: ${c.status}\n`;
+            output += `--- ⬇️ Children (Depth ${depth}) ---\n`;
+            if (children.length === 0) output += `No children found.\n`;
+            for (const c of children) {
+                const indent = '  '.repeat(c.level);
+                output += `${indent}└─> ID: ${c.id} (Ver ${c.version_id}) | Type: ${c.type} | Status: ${c.status}\n`;
+            }
+            output += `\n`;
         }
-        output += `\n`;
-    }
 
-    return { output: output.trim() };
+        return { output: output.trim() };
+    });
+
+    return graphTx();
 }
 
 
