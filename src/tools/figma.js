@@ -1187,52 +1187,195 @@ export function generateCssVariables(tokensJsonStr) {
     const UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
     const HAS_CSS_UNIT_RE =
         /%|(?:\d|\.)\s*(?:px|rem|em|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|svi|svb|lvi|lvb|dvi|dvb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|cm|mm|q|in|pc|pt)\b/i;
-    const CSS_MATH_FN_RE =
-        /^(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\s*\([\s\S]*\)$/i;
-    const CSS_MATH_KEYWORD_RE =
-        /\b(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp|pi|e|infinity|nearest|up|down|to-zero)\b/gi;
+    const INVERSE_TRIG_FN_RE = /^(?:asin|acos|atan|atan2)\s*\(/i;
+    const UNITLESS_MATH_FN_RE =
+        /^(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp)\s*\([\s\S]*\)$/i;
+    const UNITLESS_MATH_KEYWORD_RE =
+        /\b(?:calc|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp|pi|e|infinity|nearest|up|down|to-zero)\b/gi;
+    const ANGLE_LITERAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:deg|rad|grad|turn)$/i;
+    const ANGLE_UNIT_TEST_RE = /(?:\d|\.)\s*(?:deg|rad|grad|turn)\b/i;
+    const ANGLE_UNIT_STRIP_RE = /(?:\d|\.)\s*(?:deg|rad|grad|turn)\b/gi;
+    const SCI_NUM_STRIP_RE = /(?:\d+\.?\d*|\.\d+)e[+-]?\d+/gi;
+    const TRIG_INNER_RE = /\b(?:sin|cos|tan)\s*\(([^()]*)\)/gi;
+
+    const terminalMemo = new Map();
+    const unitlessMemo = new Map();
 
     const resolveTerminalEntry = (startVarName) => {
-        let current = entryByVarName.get(startVarName);
+        if (terminalMemo.has(startVarName)) {
+            return terminalMemo.get(startVarName);
+        }
+        let current = entryByVarName.get(startVarName) || null;
         const seen = new Set();
+        const chain = [];
         while (current && !seen.has(current.varName)) {
+            if (terminalMemo.has(current.varName)) {
+                current = terminalMemo.get(current.varName);
+                break;
+            }
             seen.add(current.varName);
+            chain.push(current.varName);
             const whole = WHOLE_ALIAS_RE.exec(current.rawValue.trim());
             if (!whole) break;
             const nextVar = lookupPathMap(whole[1], rawPathToVar, normPathToVar);
             if (!nextVar) break;
-            current = entryByVarName.get(nextVar);
+            const nextEntry = entryByVarName.get(nextVar);
+            if (!nextEntry) {
+                current = null;
+                break;
+            }
+            current = nextEntry;
         }
-        return current || null;
+        const resolved = current || null;
+        for (const name of chain) {
+            terminalMemo.set(name, resolved);
+        }
+        if (chain.length === 0) {
+            terminalMemo.set(startVarName, resolved);
+        }
+        return resolved;
     };
 
-    const isUnitlessNumericTerminal = (terminal, visited = new Set()) => {
-        if (!terminal || isStringType(terminal.type) || visited.has(terminal.varName)) return false;
-        visited.add(terminal.varName);
-        const raw = terminal.rawValue.trim();
-        if (UNITLESS_NUMBER_RE.test(raw)) return true;
-        const normType = String(terminal.type || '').trim().toLowerCase();
-        if (normType === 'number' && !HAS_CSS_UNIT_RE.test(raw)) return true;
-        if (
-            (!normType || normType === 'unknown') &&
-            CSS_MATH_FN_RE.test(raw) &&
-            !HAS_CSS_UNIT_RE.test(raw)
-        ) {
-            let allRefsUnitless = true;
+    const collectDirectRefTerminals = (raw) => {
+        const refs = [];
+        const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
+        let match;
+        while ((match = aliasRe.exec(raw)) !== null) {
+            const refVar = lookupPathMap(match[1], rawPathToVar, normPathToVar);
+            const refTerminal = refVar ? resolveTerminalEntry(refVar) : null;
+            refs.push(refTerminal);
+        }
+        return refs;
+    };
+
+    const isUnitlessNumericTerminal = (startTerminal) => {
+        if (!startTerminal) return false;
+        if (unitlessMemo.has(startTerminal.varName)) {
+            return unitlessMemo.get(startTerminal.varName);
+        }
+
+        const stack = [{ node: startTerminal, expanded: false }];
+        const inProgress = new Set();
+
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            const { node } = frame;
+            const varName = node.varName;
+
+            if (!frame.expanded) {
+                if (unitlessMemo.has(varName)) {
+                    stack.pop();
+                    continue;
+                }
+                if (isStringType(node.type)) {
+                    unitlessMemo.set(varName, false);
+                    stack.pop();
+                    continue;
+                }
+                const raw = node.rawValue.trim();
+                if (UNITLESS_NUMBER_RE.test(raw)) {
+                    unitlessMemo.set(varName, true);
+                    stack.pop();
+                    continue;
+                }
+                const normType = String(node.type || '').trim().toLowerCase();
+                if (normType === 'number') {
+                    if (INVERSE_TRIG_FN_RE.test(raw)) {
+                        unitlessMemo.set(varName, false);
+                    } else {
+                        const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
+                        const rawWithoutRefs = raw.replace(aliasRe, '1');
+                        unitlessMemo.set(varName, !HAS_CSS_UNIT_RE.test(rawWithoutRefs));
+                    }
+                    stack.pop();
+                    continue;
+                }
+                if (!((!normType || normType === 'unknown') && UNITLESS_MATH_FN_RE.test(raw))) {
+                    unitlessMemo.set(varName, false);
+                    stack.pop();
+                    continue;
+                }
+
+                frame.expanded = true;
+                inProgress.add(varName);
+                const refTerminals = collectDirectRefTerminals(raw);
+                const pushedForNode = new Set();
+                for (let i = refTerminals.length - 1; i >= 0; i--) {
+                    const refTerminal = refTerminals[i];
+                    if (
+                        refTerminal &&
+                        !unitlessMemo.has(refTerminal.varName) &&
+                        !inProgress.has(refTerminal.varName) &&
+                        !pushedForNode.has(refTerminal.varName)
+                    ) {
+                        pushedForNode.add(refTerminal.varName);
+                        stack.push({ node: refTerminal, expanded: false });
+                    }
+                }
+                continue;
+            }
+
+            stack.pop();
+            inProgress.delete(varName);
+            if (unitlessMemo.has(varName)) {
+                continue;
+            }
+
+            const raw = node.rawValue.trim();
+            let allRefsValid = true;
             const aliasRe = new RegExp(ALIAS_TOKEN_RE.source, 'g');
             const substituted = raw.replace(aliasRe, (_match, ref) => {
                 const refVar = lookupPathMap(ref, rawPathToVar, normPathToVar);
                 const refTerminal = refVar ? resolveTerminalEntry(refVar) : null;
-                if (!isUnitlessNumericTerminal(refTerminal, new Set(visited))) {
-                    allRefsUnitless = false;
+                if (refTerminal && unitlessMemo.get(refTerminal.varName) === true) {
+                    return '1';
                 }
+                if (refTerminal && ANGLE_LITERAL_RE.test(refTerminal.rawValue.trim())) {
+                    return '1deg';
+                }
+                allRefsValid = false;
                 return '1';
             });
-            if (!allRefsUnitless) return false;
-            const remainder = substituted.replace(CSS_MATH_KEYWORD_RE, '');
-            return /^[0-9.+\-*/(),\s]+$/.test(remainder) && /\d/.test(remainder);
+
+            if (!allRefsValid) {
+                unitlessMemo.set(varName, false);
+                continue;
+            }
+
+            let collapsed = substituted;
+            for (let pass = 0; pass < 16; pass++) {
+                const nextCollapsed = collapsed.replace(TRIG_INNER_RE, (fullMatch, inner) => {
+                    if (HAS_CSS_UNIT_RE.test(inner)) {
+                        return fullMatch;
+                    }
+                    const cleanedInner = inner
+                        .replace(SCI_NUM_STRIP_RE, '1')
+                        .replace(ANGLE_UNIT_STRIP_RE, '1')
+                        .replace(UNITLESS_MATH_KEYWORD_RE, '');
+                    if (/^[0-9.+\-*/(),\s]+$/.test(cleanedInner) && /\d/.test(cleanedInner)) {
+                        return '1';
+                    }
+                    return fullMatch;
+                });
+                if (nextCollapsed === collapsed) break;
+                collapsed = nextCollapsed;
+            }
+
+            if (HAS_CSS_UNIT_RE.test(collapsed) || ANGLE_UNIT_TEST_RE.test(collapsed)) {
+                unitlessMemo.set(varName, false);
+                continue;
+            }
+
+            const remainder = collapsed
+                .replace(SCI_NUM_STRIP_RE, '1')
+                .replace(UNITLESS_MATH_KEYWORD_RE, '');
+            unitlessMemo.set(
+                varName,
+                /^[0-9.+\-*/(),\s]+$/.test(remainder) && /\d/.test(remainder)
+            );
         }
-        return false;
+
+        return Boolean(unitlessMemo.get(startTerminal.varName));
     };
 
     const formatGradientPositionAlias = (posRef) => {

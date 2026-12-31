@@ -32,7 +32,7 @@ const CLOSE_FENCE_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
 const NEGATION_CLAUSE_RE =
     /\b(?:no|without|avoid|disable|omit|exclude|remove)\s+(?:(?:any|a|an|the)\s+)?([^,.;!?]+)/g;
 const CLAUSE_SPLIT_RE =
-    /[,.;!?]+|\b(?:but|however|with|featuring|including|plus)\b|\band\s+(?=(?:(?:please|also)\s+)?(?:enable|enabling|add|adding|include|including|keep|keeping|allow|allowing|with|use|using|apply|applying|feature|featuring|want|wanting|have|having|show|showing|turn\s+on|preserve|preserving|retain|retaining)\b)/i;
+    /[,.;!?]+|\b(?:but|however|with|featuring|including|plus)\b|\band\s+(?=(?:(?:please|also)\s+)*(?:enable|enabling|add|adding|include|including|keep|keeping|allow|allowing|with|use|using|apply|applying|feature|featuring|want|wanting|have|having|show|showing|turn\s+on|preserve|preserving|retain|retaining)\b)/i;
 const GLASS_TERM_RE = /\b(?:glass|glassmorphism|blur|frosted|translucent|backdrop)\b/;
 const HOVER_TERM_RE = /\b(?:hover|lift|interactive)\b/;
 const SASS_ONLY_AT_RULES = new Set([
@@ -69,6 +69,8 @@ const HTML_ELEMENT_NAMES = new Set([
     'var', 'video', 'wbr', 'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline',
     'polygon', 'text', 'tspan', 'defs', 'symbol', 'use', 'clippath', 'mask', 'pattern',
     'lineargradient', 'radialgradient', 'stop', 'filter', 'foreignobject', 'image',
+    'marker', 'desc', 'view', 'metadata', 'switch', 'animate', 'animatemotion',
+    'animatetransform', 'set', 'mpath',
 ]);
 
 function hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen) {
@@ -187,8 +189,14 @@ function parseFencedBlocks(rawResponse) {
                     continue;
                 }
                 if (ch === '/' && line[i + 1] === '*') {
+                    let tokStart = i;
+                    while (tokStart > 0 && !/\s/.test(line[tokStart - 1])) {
+                        tokStart--;
+                    }
+                    const prefix = line.slice(tokStart, i);
                     const isPathWildcard =
-                        i > 0 && /[A-Za-z0-9_.\-/]/.test(line[i - 1]) && !/[{};]/.test(line);
+                        prefix.length > 0 &&
+                        /^(?:https?:\/\/|\.{0,2}\/|~\/|[A-Za-z_][A-Za-z0-9_.-]*\/)/.test(prefix);
                     if (!isPathWildcard) {
                         const globalIdx = lineStart + i;
                         if (rawResponse.indexOf('*/', globalIdx + 2) !== -1) {
@@ -224,11 +232,26 @@ function parseFencedBlocks(rawResponse) {
 
         if (shouldCloseFence && isCssFence && fenceInBlockComment) {
             const commentCloseIdx = rawResponse.indexOf('*/', lineStart);
-            if (
-                commentCloseIdx !== -1 &&
-                hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen)
-            ) {
-                shouldCloseFence = false;
+            if (nlIdx !== -1 && commentCloseIdx >= nlIdx + 1) {
+                const between = rawResponse.slice(nlIdx + 1, commentCloseIdx);
+                const hasNestedCommentStart = between.includes('/*');
+                let hasOpenFenceBetween = false;
+                if (!hasNestedCommentStart) {
+                    for (const betweenLine of between.split(/\r?\n/)) {
+                        const openMatch = OPEN_FENCE_RE.exec(betweenLine);
+                        if (openMatch && !openMatch[2].includes('`')) {
+                            hasOpenFenceBetween = true;
+                            break;
+                        }
+                    }
+                }
+                if (
+                    !hasNestedCommentStart &&
+                    !hasOpenFenceBetween &&
+                    hasLaterCloseFenceBeforeOpen(rawResponse, commentCloseIdx, fenceLen)
+                ) {
+                    shouldCloseFence = false;
+                }
             }
         }
 
@@ -311,6 +334,10 @@ function hasUnquotedScssVariable(text) {
             if (ch === quote) quote = null;
             continue;
         }
+        if (ch === '\\') {
+            i++;
+            continue;
+        }
         if (ch === '/' && text[i + 1] === '*') {
             const end = text.indexOf('*/', i + 2);
             if (end === -1) break;
@@ -378,6 +405,10 @@ function hasUnquotedBacktick(text) {
                 continue;
             }
             if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '\\') {
+            i++;
             continue;
         }
         if (ch === '/' && text[i + 1] === '*') {
@@ -466,6 +497,16 @@ function hasUnquotedApostrophe(line, initialParenDepth = 0) {
         }
         if (ch === "'" || ch === '\u2019') {
             if (bracketDepth === 0 && parenDepth === 0) {
+                if (ch === '\u2019') {
+                    let tokStart = i;
+                    while (tokStart > 0 && !/[\s,>+~()[\]]/.test(line[tokStart - 1])) {
+                        tokStart--;
+                    }
+                    const lead = line[tokStart];
+                    if (lead === '.' || lead === '#' || lead === ':') {
+                        continue;
+                    }
+                }
                 return true;
             }
             if (ch === "'") {
@@ -653,7 +694,7 @@ function stripAttrAndPseudoContent(seg) {
 function isProseLikeSelectorLine(line, { inParen = false, inSelectorList = false } = {}) {
     const trimmed = line.trim();
     if (!trimmed) return false;
-    if (/[.!?;]$/.test(trimmed)) return true;
+    if (/(?:^|[^\\])(?:\\\\)*[.!?;]$/.test(trimmed)) return true;
     if (hasInvalidSelectorParens(trimmed) || hasUnquotedApostrophe(trimmed, inParen ? 1 : 0)) {
         return true;
     }
@@ -815,6 +856,11 @@ function extractAndValidateCss(rawResponse) {
         const nonEmpty = cssBlocks.map((b) => b.content).filter((c) => c.length > 0);
         if (nonEmpty.length === 0) {
             throw new Error('Empty CSS block from LLM');
+        }
+        if (nonEmpty.length > 1) {
+            for (const blockCss of nonEmpty) {
+                postcss.parse(blockCss);
+            }
         }
         cleanedCss = nonEmpty.join('\n\n');
     } else {

@@ -1810,3 +1810,212 @@ test('R05 tailwind (Astra P2 #10): custom property names and quoted strings do n
     assert.strictEqual(leadingDotProgressive.tailwind_classes, '');
     assert.deepStrictEqual(leadingDotProgressive.unmapped_css, ['width: 100%;', 'width: .5cqi;']);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 11. R06 Lens 2 Regression Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('R06 component-styles (Carbon P1 #1, Astra P1 #2): multi-block unclosed CSS comments followed by css/text/untagged fences are rejected while single-block commented closing fence still passes', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const multiBlockCases = [
+        // Followed by tagged ```css block containing /* ... */
+        '```css\n/* unclosed\n.a { color: red; }\n```\n\n```css\n/* next */\n.b { color: blue; }\n```',
+        // Followed by tagged ```text block containing */
+        '```css\n/* unclosed\n.a { color: red; }\n```\n\n```text\nnote */\n```',
+        // Followed by untagged ``` block containing */ and a live rule
+        '```css\n/* unclosed\n.a { color: red; }\n```\n\n```\nnote */\n.b { color: blue; }\n```',
+    ];
+    for (const bad of multiBlockCases) {
+        t.mock.method(componentDeps, 'chat', async () => bad);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected multi-block unclosed CSS comment rejection for: ${bad}`);
+    }
+
+    // Single-block commented closing fence must still pass
+    const singleBlockCommentedClose = '```css\n/*\n```\n*/\n.card { color: green; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => singleBlockCommentedClose);
+    const resOk = await generateComponentStyles('card');
+    assert.strictEqual(resOk.css, '/*\n```\n*/\n.card { color: green; }');
+    postcss.parse(resOk.css);
+});
+
+test('R06 component-styles (Astra P1 #1, Carbon P2 #5, Astra P2 #6): selector-adjacent raw CSS comments preserve live CSS while local path wildcards still extract fences', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const adjacentInline = '.card/*\n```css\n.old{color:red}\n```\n*/{color:green}';
+    t.mock.method(componentDeps, 'chat', async () => adjacentInline);
+    const resInline = await generateComponentStyles('card');
+    assert.strictEqual(resInline.css, adjacentInline);
+    postcss.parse(resInline.css);
+
+    const adjacentMultiline = '.card/*\n```\n*/\n{ color: red; }';
+    t.mock.method(componentDeps, 'chat', async () => adjacentMultiline);
+    const resMultiline = await generateComponentStyles('card');
+    assert.strictEqual(resMultiline.css, adjacentMultiline);
+    postcss.parse(resMultiline.css);
+
+    const pathWildcardWithSemicolon =
+        'Applies to /docs/*: use this;\n```css\n/* docs */\n.card { color: teal; }\n```';
+    t.mock.method(componentDeps, 'chat', async () => pathWildcardWithSemicolon);
+    const resWildcard = await generateComponentStyles('card');
+    assert.strictEqual(resWildcard.css, '/* docs */\n.card { color: teal; }');
+    postcss.parse(resWildcard.css);
+});
+
+test('R06 component-styles (Carbon P1 #3, Astra P2 #8, #9, #10, #12): outside-quote backslash escapes, escaped terminal punctuation, Unicode U+2019 identifiers, SVG tags, and consecutive politeness modifiers', async (t) => {
+    t.mock.method(componentDeps, 'queryDesignRules', async () => []);
+
+    const validCases = [
+        ".it\\'s-ok { content: 'a\\`b'; }",
+        '.code-\\`block\\` { color: red; }',
+        ".card { font-family: It\\'s, '$not-scss'; }",
+        '.card,\n.font-bold\\! { color: red; }',
+        '.foo\\!\n, .bar { color: red; }',
+        '.l\u2019été { color: red; }',
+        '.card,\nMarker .icon { fill: currentColor; }',
+    ];
+    for (const good of validCases) {
+        t.mock.method(componentDeps, 'chat', async () => good);
+        const res = await generateComponentStyles('card');
+        assert.strictEqual(res.css, good, `Expected valid CSS to pass: ${good}`);
+        postcss.parse(res.css);
+    }
+
+    const bypassCases = [
+        ".it\\'s-ok { color: red; }\n.x { content: `oops`; }",
+        ".card { font-family: It\\'s, $primary-font; }",
+        'Here\u2019s how\n.card { color: red; }',
+        'Here\u2019s the CSS .card { color: red; }',
+    ];
+    for (const bad of bypassCases) {
+        t.mock.method(componentDeps, 'chat', async () => bad);
+        const res = await generateComponentStyles('card');
+        assert.ok(res.error, `Expected bypass/prose rejection for: ${bad}`);
+    }
+
+    // Consecutive politeness modifiers
+    const politeBoth = buildDeterministicComponentCss(
+        'button without glass and please also enable hover'
+    );
+    postcss.parse(politeBoth);
+    assert.strictEqual(politeBoth.includes('backdrop-filter'), false);
+    assert.ok(politeBoth.includes(':hover'));
+});
+
+test('R06 figma (Carbon P1 #2, Astra P1 #3): 25-deep diamond DAG completes in <100ms and 3000-token linear calc() chain avoids RangeError', () => {
+    // 25-deep diamond DAG
+    const diamondTokens = {
+        d0: { $value: 0.5 },
+    };
+    for (let i = 1; i <= 25; i++) {
+        diamondTokens[`d${i}`] = { $value: `calc({d${i - 1}} + {d${i - 1}})` };
+    }
+    diamondTokens.grad = {
+        $type: 'gradient',
+        $value: [{ color: 'red', position: '{d25}' }, { color: 'blue', position: '100%' }],
+    };
+
+    const t0 = performance.now();
+    const diamondCss = generateCssVariables(JSON.stringify(diamondTokens));
+    const elapsedMs = performance.now() - t0;
+    postcss.parse(diamondCss);
+    assert.ok(
+        elapsedMs < 100,
+        `Expected 25-deep diamond DAG to complete in <100ms, took ${elapsedMs.toFixed(2)}ms`
+    );
+    assert.ok(diamondCss.includes('--grad: red calc(var(--d25) * 100%), blue 100%;'));
+
+    // 3,000-token linear calc() chain
+    const chainTokens = {
+        t0: { $value: 0.25 },
+    };
+    for (let i = 1; i < 3000; i++) {
+        chainTokens[`t${i}`] = { $value: `calc({t${i - 1}} + 0)` };
+    }
+    chainTokens.grad = {
+        $type: 'gradient',
+        $value: [{ color: 'red', position: '{t2999}' }, { color: 'blue', position: '100%' }],
+    };
+
+    const chainCss = generateCssVariables(JSON.stringify(chainTokens));
+    postcss.parse(chainCss);
+    assert.ok(chainCss.includes('--grad: red calc(var(--t2999) * 100%), blue 100%;'));
+});
+
+test('R06 figma (Astra P1 #4, Astra P2 #13 & #14): inverse trig stays var(--p), sin(30deg)/calc(sin(30deg)/2)/calc(5e-1)/unit-named alias refs convert to calc(var(--p) * 100%)', () => {
+    const tokens = {
+        invUntyped: { $value: 'asin(0.5)' },
+        invNumber: { $type: 'number', $value: 'asin(0.5)' },
+        sinDirect: { $value: 'sin(30deg)' },
+        sinCalc: { $value: 'calc(sin(30deg) / 2)' },
+        sciCalc: { $value: 'calc(5e-1)' },
+        step2px: { $value: 1 },
+        aliasUnitName: { $value: 'calc({step2px}/2)' },
+        gradInvUntyped: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{invUntyped}' }, { color: 'blue', position: '100%' }],
+        },
+        gradInvNumber: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{invNumber}' }, { color: 'blue', position: '100%' }],
+        },
+        gradSinDirect: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{sinDirect}' }, { color: 'blue', position: '100%' }],
+        },
+        gradSinCalc: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{sinCalc}' }, { color: 'blue', position: '100%' }],
+        },
+        gradSciCalc: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{sciCalc}' }, { color: 'blue', position: '100%' }],
+        },
+        gradAliasUnitName: {
+            $type: 'gradient',
+            $value: [{ color: 'red', position: '{aliasUnitName}' }, { color: 'blue', position: '100%' }],
+        },
+    };
+
+    const css = generateCssVariables(JSON.stringify(tokens));
+    postcss.parse(css);
+
+    assert.ok(css.includes('--grad-inv-untyped: red var(--inv-untyped), blue 100%;'));
+    assert.ok(css.includes('--grad-inv-number: red var(--inv-number), blue 100%;'));
+    assert.ok(css.includes('--grad-sin-direct: red calc(var(--sin-direct) * 100%), blue 100%;'));
+    assert.ok(css.includes('--grad-sin-calc: red calc(var(--sin-calc) * 100%), blue 100%;'));
+    assert.ok(css.includes('--grad-sci-calc: red calc(var(--sci-calc) * 100%), blue 100%;'));
+    assert.ok(css.includes('--grad-alias-unit-name: red calc(var(--alias-unit-name) * 100%), blue 100%;'));
+});
+
+test('R06 tailwind (Astra P1 #5, Carbon P2 #4, Astra P2 #15): scientific notation progressive units, escaped/non-ASCII custom props, and outside-quote escapes', () => {
+    // Scientific notation progressive unit preserves fallback
+    const sciProgressive = cssToTailwind('width: 100%; width: 1e2cqi;');
+    assert.strictEqual(sciProgressive.tailwind_classes, '');
+    assert.deepStrictEqual(sciProgressive.unmapped_css, ['width: 100%;', 'width: 1e2cqi;']);
+
+    // Escaped & non-ASCII custom property names must NOT trigger false progressive fallbacks
+    for (const decl of [
+        'width: 100%; width: var(--foo\\.5cqi);',
+        'width: 100%; width: var(--a\\:10dvh);',
+        'width: 100%; width: var(--café-10dvh);',
+    ]) {
+        const res = cssToTailwind(decl);
+        assert.strictEqual(res.tailwind_classes, '', `Unexpected classes for: ${decl}`);
+        assert.strictEqual(res.unmapped_css.length, 1, `False progressive fallback for: ${decl}`);
+    }
+
+    // Outside-quote escape before quoted string must NOT toggle quote mode
+    const outsideEscapeQuoted = cssToTailwind("content: 'a'; content: attr(data-x\\'y) '2cqmin';");
+    assert.strictEqual(outsideEscapeQuoted.tailwind_classes, '');
+    assert.deepStrictEqual(outsideEscapeQuoted.unmapped_css, ["content: attr(data-x\\'y) '2cqmin';"]);
+
+    // Escaped apostrophe inside custom prop name with real progressive fallback DOES preserve both
+    const escapedCustomPropFallback = cssToTailwind("width: 100%; width: var(--it\\'s, 10cqi);");
+    assert.strictEqual(escapedCustomPropFallback.tailwind_classes, '');
+    assert.deepStrictEqual(escapedCustomPropFallback.unmapped_css, [
+        'width: 100%;',
+        "width: var(--it\\'s, 10cqi);",
+    ]);
+});

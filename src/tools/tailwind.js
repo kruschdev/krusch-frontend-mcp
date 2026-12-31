@@ -395,15 +395,17 @@ for (const [shorthand, longhands] of Object.entries(SHORTHAND_LONGHAND_MAP)) {
 }
 
 const PROGRESSIVE_CSS_RE =
-    /(?:^|[^a-zA-Z0-9_-])(?:(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|[+-]?(?:\d+\.?\d*|\.\d+)(?:dvh|svh|lvh|dvw|svw|lvw|dvmin|dvmax|svmin|svmax|lvmin|lvmax|cqi|cqb|cqw|cqh|cqmin|cqmax|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b)/i;
+    /(?:^|[^a-zA-Z0-9_-])(?:(?:color|oklch|oklab|lab|lch|color-mix|light-dark|anchor|env)\s*\(|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:dvh|svh|lvh|dvw|svw|lvw|dvmin|dvmax|svmin|svmax|lvmin|lvmax|cqi|cqb|cqw|cqh|cqmin|cqmax|vi|vb|dvi|dvb|svi|svb|lvi|lvb)\b)/i;
 
 function stripQuotedAndCustomPropTokens(rawValue) {
     let out = '';
     let quote = null;
-    for (let i = 0; i < rawValue.length; i++) {
+    const len = rawValue.length;
+
+    for (let i = 0; i < len; i++) {
         const ch = rawValue[i];
         if (quote) {
-            if (ch === '\\' && i + 1 < rawValue.length) {
+            if (ch === '\\' && i + 1 < len) {
                 i++;
                 continue;
             }
@@ -418,9 +420,54 @@ function stripQuotedAndCustomPropTokens(rawValue) {
             out += ' ';
             continue;
         }
+        if (ch === '\\') {
+            if (i + 1 < len) {
+                i++;
+            }
+            out += ' ';
+            continue;
+        }
+        if (
+            ch === '-' &&
+            i + 1 < len &&
+            rawValue[i + 1] === '-' &&
+            (i === 0 || /[^A-Za-z0-9_-]/.test(rawValue[i - 1]))
+        ) {
+            let j = i + 2;
+            while (j < len) {
+                const c = rawValue[j];
+                if (c === '\\' && j + 1 < len) {
+                    const next = rawValue[j + 1];
+                    if (/[0-9a-fA-F]/.test(next)) {
+                        let hexEnd = j + 2;
+                        while (hexEnd < len && hexEnd - (j + 1) < 6 && /[0-9a-fA-F]/.test(rawValue[hexEnd])) {
+                            hexEnd++;
+                        }
+                        if (hexEnd < len && rawValue[hexEnd] === '\r' && rawValue[hexEnd + 1] === '\n') {
+                            hexEnd += 2;
+                        } else if (hexEnd < len && /[ \t\n\r\f]/.test(rawValue[hexEnd])) {
+                            hexEnd++;
+                        }
+                        j = hexEnd;
+                        continue;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if (/[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) >= 0x80) {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            out += ' ';
+            i = j - 1;
+            continue;
+        }
         out += ch;
     }
-    return out.replace(/--[A-Za-z0-9_-]+/g, ' ');
+
+    return out;
 }
 
 function isProgressiveCssValue(rawValue) {
